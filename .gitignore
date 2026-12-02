@@ -10,3 +10,5 @@ engines/src/*.tgz
 engines/packages/*.pkg
 *.swp
 *~
+bug_report.md
+bug_review.md
