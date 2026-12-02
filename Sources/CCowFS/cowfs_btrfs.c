@@ -1067,6 +1067,24 @@ static int btrfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, 
     if (btrfs_rw_getattr(fs, moved_oid, &attr) != 0) return -ENOENT;
     uint8_t dt = (attr.file_type == 2U) ? 2U : ((attr.file_type == 3U) ? 7U : 1U);
 
+    if (attr.file_type == 2U && old_dir != new_dir) {
+        if (new_dir == moved_oid) return -EINVAL;
+        uint64_t root_oid = btrfs_rw_root_ino(fs);
+        uint64_t cur = new_dir;
+        for (size_t depth = 0; depth < 4096U && cur != root_oid && cur != 0; depth++) {
+            uint64_t parent = 0;
+            for (size_t i = 0; i < b->item_count; i++) {
+                if (b->items[i].oid == cur && b->items[i].type == BTRFS_INODE_REF_KEY) {
+                    parent = b->items[i].offset;
+                    break;
+                }
+            }
+            if (parent == moved_oid) return -EINVAL;
+            if (parent == 0 || parent == cur) break;
+            cur = parent;
+        }
+    }
+
     /* Remove any existing destination entry */
     uint64_t dst_oid = 0;
     if (btrfs_rw_lookup(fs, new_dir, new_name, &dst_oid) == 0 && dst_oid != moved_oid) {

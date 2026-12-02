@@ -175,7 +175,16 @@ $ICON_PLIST_ENTRY
 EOF
 
 # 4. Codesign application bundle (inside-out signing)
-sign_target() {
+sign_binary() {
+    local target="$1"
+    if [ -n "$SIGNING_IDENTITY" ]; then
+        codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$target"
+    else
+        codesign --force -s - "$target"
+    fi
+}
+
+sign_host_app() {
     local target="$1"
     if [ -n "$SIGNING_IDENTITY" ]; then
         if [ -f "$ENTITLEMENTS" ]; then
@@ -191,7 +200,7 @@ sign_target() {
 echo "==> Signing embedded binaries and helper engines..."
 find "$APP_RESOURCES/bin" "$APP_RESOURCES/engines" -type f -perm +111 2>/dev/null | while read -r bin; do
     if file "$bin" | grep -q "Mach-O"; then
-        sign_target "$bin"
+        sign_binary "$bin"
     fi
 done
 
@@ -205,15 +214,15 @@ if [ -d "$APP_CONTENTS/PlugIns/MontserratFSKit.appex" ]; then
     if [ -n "$SIGNING_IDENTITY" ] && [ -f "$APPEX_PATH/Contents/embedded.provisionprofile" ] && [ -f "$FSKIT_ENTITLEMENTS" ]; then
         codesign --force --options runtime --entitlements "$FSKIT_ENTITLEMENTS" --sign "$SIGNING_IDENTITY" "$APPEX_PATH"
     else
-        sign_target "$APPEX_PATH"
+        sign_binary "$APPEX_PATH"
     fi
 fi
 
 echo "==> Signing main application executable..."
-sign_target "$APP_MACOS/MontserratApp"
+sign_host_app "$APP_MACOS/MontserratApp"
 
 echo "==> Signing application bundle..."
-sign_target "$APP_BUNDLE"
+sign_host_app "$APP_BUNDLE"
 
 # 5. Create Distributable DMG
 DMG_STAGING="$(mktemp -d -t montserrat_dmg)"

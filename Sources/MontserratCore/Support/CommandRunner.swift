@@ -25,7 +25,11 @@ public enum CommandRunner {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         if let env = environment {
-            process.environment = env
+            var merged = ProcessInfo.processInfo.environment
+            for (k, v) in env {
+                merged[k] = v
+            }
+            process.environment = merged
         }
         if let dir = workingDirectory {
             process.currentDirectoryURL = dir

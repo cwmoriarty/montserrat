@@ -141,6 +141,7 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
     public let isReadOnly: Bool
+    public var isMounted: Bool { ext4Ctx != nil }
 
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, devicePath: String, readOnly: Bool = false) {
         self.blockResource = nil
@@ -387,12 +388,14 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
         var outIno: UInt64 = 0
         let rc: Int32
         if type == .directory {
+            let mode = newAttributes.isValid(.mode) ? newAttributes.mode : 0o755
             rc = nameStr.withCString { cName in
-                ext4_bridge_mkdir(ctx, dirIno, cName, 0o755, &outIno)
+                ext4_bridge_mkdir(ctx, dirIno, cName, mode, &outIno)
             }
         } else {
+            let mode = newAttributes.isValid(.mode) ? newAttributes.mode : 0o644
             rc = nameStr.withCString { cName in
-                ext4_bridge_create(ctx, dirIno, cName, 0o644, &outIno)
+                ext4_bridge_create(ctx, dirIno, cName, mode, &outIno)
             }
         }
 
@@ -637,6 +640,16 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
         getAttributes(FSItem.GetAttributesRequest(), of: item, replyHandler: reply)
     }
 
+    internal func directoryVerifier(for dirIno: UInt64) -> FSDirectoryVerifier {
+        guard let ctx = ext4Ctx else { return FSDirectoryVerifier(rawValue: 1) }
+        var dirAttrs = ext4_item_attrs_t()
+        guard ext4_bridge_get_attrs(ctx, dirIno, &dirAttrs) == 0, dirAttrs.file_type == 2 else {
+            return FSDirectoryVerifier(rawValue: 1)
+        }
+        let mixed = (dirAttrs.mtime_sec &<< 32) ^ UInt64(dirAttrs.mtime_nsec) ^ dirAttrs.ctime_sec ^ dirAttrs.size
+        return FSDirectoryVerifier(rawValue: mixed == 0 ? 1 : mixed)
+    }
+
     public func enumerateDirectory(
         _ directory: FSItem,
         startingAt cookie: FSDirectoryCookie,
@@ -651,8 +664,18 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
         }
 
         let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? 2
+        var dirAttrs = ext4_item_attrs_t()
+        let attrRc = ext4_bridge_get_attrs(ctx, dirIno, &dirAttrs)
+        if attrRc != 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-attrRc)))
+            return
+        }
+        if dirAttrs.file_type != 2 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR)))
+            return
+        }
 
-        _ = ext4_bridge_readdir(ctx, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
+        let rc = ext4_bridge_readdir(ctx, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
             guard let userCtx = userCtx, let cName = cName else { return Int32(0) }
             let unmanagedPacker = Unmanaged<FSDirectoryEntryPacker>.fromOpaque(userCtx).takeUnretainedValue()
             let nameStr = String(cString: cName)
@@ -675,7 +698,12 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
             return success ? Int32(1) : Int32(0)
         }, Unmanaged.passUnretained(packer).toOpaque())
 
-        reply(FSDirectoryVerifier(rawValue: verifier.rawValue + 1), nil)
+        if rc != 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+            return
+        }
+
+        reply(directoryVerifier(for: dirIno), nil)
     }
 
     public func readSymbolicLink(
@@ -697,7 +725,7 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
             }
             reply(FSFileName(string: target), nil)
         } else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
         }
     }
 
@@ -713,6 +741,14 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
             reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return
         }
+        guard offset >= 0, length >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if length == 0 {
+            reply(0, nil)
+            return
+        }
 
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? 2
         var actuallyRead: Int = 0
@@ -723,8 +759,9 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
                 readErr = -EINVAL
                 return
             }
+            let clampedLen = min(length, rawBuf.count)
             var got: Int = 0
-            let rc = ext4_bridge_read(ctx, ino, UInt64(offset), length, baseAddr, &got)
+            let rc = ext4_bridge_read(ctx, ino, UInt64(offset), clampedLen, baseAddr, &got)
             if rc == 0 {
                 actuallyRead = got
             } else {
@@ -755,6 +792,15 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
             return
         }
 
+        guard offset >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if contents.isEmpty {
+            reply(0, nil)
+            return
+        }
+
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? 2
         var written: Int = 0
 
@@ -781,6 +827,7 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     private var ioBridge: FSBlockDeviceIOBridge?
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
+    public var isMounted: Bool { lfsHandle != nil }
 
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource) {
         self.blockResource = resource
@@ -990,7 +1037,7 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? legacyfs_root_ino(h)
         let packCtx = LegacyDirPackContext(packer: packer, skipCount: cookie.rawValue)
 
-        _ = legacyfs_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
+        let rc = legacyfs_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
             guard let rawCtx, let cName else { return 0 }
             let ctx = Unmanaged<LegacyDirPackContext>.fromOpaque(rawCtx).takeUnretainedValue()
             let currentIdx = ctx.index
@@ -1015,7 +1062,11 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             return ok ? 0 : 1
         }, Unmanaged.passUnretained(packCtx).toOpaque())
 
-        reply(FSDirectoryVerifier(rawValue: verifier.rawValue + 1), nil)
+        if rc < 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+            return
+        }
+        reply(FSDirectoryVerifier(rawValue: 1), nil)
     }
 
     public func readSymbolicLink(_ item: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
@@ -1040,6 +1091,14 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return
         }
+        guard offset >= 0, length >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if length == 0 {
+            reply(0, nil)
+            return
+        }
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? legacyfs_root_ino(h)
         var actuallyRead = 0
         var readErr: Int32 = 0
@@ -1048,8 +1107,9 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 readErr = -EINVAL
                 return
             }
+            let clampedLen = min(length, rawBuf.count)
             var got = 0
-            let rc = legacyfs_read(h, ino, UInt64(max(offset, 0)), length, base, &got)
+            let rc = legacyfs_read(h, ino, UInt64(offset), clampedLen, base, &got)
             if rc == 0 {
                 actuallyRead = got
             } else {
@@ -1075,6 +1135,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     private var ioBridge: FSBlockDeviceIOBridge?
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
+    public var isMounted: Bool { aexHandle != nil }
 
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource) {
         self.blockResource = resource
@@ -1275,7 +1336,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
         let packCtx = AEXDirPackContext(packer: packer, skipCount: cookie.rawValue)
 
-        _ = aex_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
+        let rc = aex_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
             guard let rawCtx, let cName else { return 0 }
             let ctx = Unmanaged<AEXDirPackContext>.fromOpaque(rawCtx).takeUnretainedValue()
             let currentIdx = ctx.index
@@ -1298,7 +1359,11 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
             return ok ? 0 : 1
         }, Unmanaged.passUnretained(packCtx).toOpaque())
 
-        reply(FSDirectoryVerifier(rawValue: verifier.rawValue + 1), nil)
+        if rc < 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+            return
+        }
+        reply(FSDirectoryVerifier(rawValue: 1), nil)
     }
 
     public func readSymbolicLink(_ item: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
@@ -1323,13 +1388,22 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
             reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return
         }
+        guard offset >= 0, length >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if length == 0 {
+            reply(0, nil)
+            return
+        }
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
         var actuallyRead = 0
         var readErr: Int32 = 0
         buffer.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { readErr = -EINVAL; return }
+            let clampedLen = min(length, rawBuf.count)
             var got = 0
-            let rc = aex_read(h, ino, UInt64(max(offset, 0)), length, base, &got)
+            let rc = aex_read(h, ino, UInt64(offset), clampedLen, base, &got)
             if rc == 0 { actuallyRead = got } else { readErr = rc }
         }
         if readErr == 0 {
@@ -1353,6 +1427,7 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
     public let isReadOnly: Bool
+    public var isMounted: Bool { cowHandle != nil }
 
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, kind: cowfs_kind_t, devicePath: String, readOnly: Bool = false) {
         self.kind = kind
@@ -1775,6 +1850,16 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         getAttributes(FSItem.GetAttributesRequest(), of: item, replyHandler: reply)
     }
 
+    internal func directoryVerifier(for dirIno: UInt64) -> FSDirectoryVerifier {
+        guard let h = cowHandle else { return FSDirectoryVerifier(rawValue: 1) }
+        var cAttrs = cowfs_item_attrs_t()
+        guard cowfs_getattr(h, dirIno, &cAttrs) == 0, cAttrs.file_type == 2 else {
+            return FSDirectoryVerifier(rawValue: 1)
+        }
+        let mixed = (UInt64(bitPattern: cAttrs.mtime_sec) &<< 32) ^ UInt64(bitPattern: cAttrs.ctime_sec) ^ cAttrs.size
+        return FSDirectoryVerifier(rawValue: mixed == 0 ? 1 : mixed)
+    }
+
     public func enumerateDirectory(
         _ directory: FSItem,
         startingAt cookie: FSDirectoryCookie,
@@ -1788,7 +1873,17 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             return
         }
         let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? cowfs_root_ino(h)
-        _ = cowfs_readdir(h, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
+        var dirAttrs = cowfs_item_attrs_t()
+        let attrRc = cowfs_getattr(h, dirIno, &dirAttrs)
+        if attrRc != 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-attrRc)))
+            return
+        }
+        if dirAttrs.file_type != 2 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR)))
+            return
+        }
+        let rc = cowfs_readdir(h, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
             guard let userCtx, let cName else { return 0 }
             let unmanagedPacker = Unmanaged<FSDirectoryEntryPacker>.fromOpaque(userCtx).takeUnretainedValue()
             let itemType: FSItem.ItemType
@@ -1807,7 +1902,11 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             )
             return ok ? 0 : 1
         }, Unmanaged.passUnretained(packer).toOpaque())
-        reply(FSDirectoryVerifier(rawValue: verifier.rawValue + 1), nil)
+        if rc != 0 {
+            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+            return
+        }
+        reply(directoryVerifier(for: dirIno), nil)
     }
 
     public func readSymbolicLink(_ item: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
@@ -1838,6 +1937,14 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return
         }
+        guard offset >= 0, length >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if length == 0 {
+            reply(0, nil)
+            return
+        }
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? cowfs_root_ino(h)
         var actuallyRead = 0
         var readErr: Int32 = 0
@@ -1846,8 +1953,9 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 readErr = -EINVAL
                 return
             }
+            let clampedLen = min(length, rawBuf.count)
             var got = 0
-            let rc = cowfs_read(h, ino, UInt64(max(offset, 0)), length, base, &got)
+            let rc = cowfs_read(h, ino, UInt64(offset), clampedLen, base, &got)
             if rc == 0 {
                 actuallyRead = got
             } else {
@@ -1875,12 +1983,20 @@ public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
             return
         }
+        guard offset >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if contents.isEmpty {
+            reply(0, nil)
+            return
+        }
         let ino = (item as? Ext4FSItem)?.inodeNumber ?? cowfs_root_ino(h)
         var written = 0
         let rc = contents.withUnsafeBytes { rawBuf -> Int32 in
             guard let base = rawBuf.baseAddress else { return -EINVAL }
             var outW = 0
-            let r = cowfs_write(h, ino, UInt64(max(offset, 0)), contents.count, base, &outW)
+            let r = cowfs_write(h, ino, UInt64(offset), contents.count, base, &outW)
             written = outW
             return r
         }
@@ -1936,12 +2052,16 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         }
 
         let reader = FSBlockDeviceIOBridge(resource: blockResource)
-        let probeResult = SuperblockProbe.probe(reader: reader) ?? SuperblockProbe.probe(path: "/dev/\(blockResource.bsdName)")
+        guard let probe = SuperblockProbe.probe(reader: reader) ?? SuperblockProbe.probe(path: "/dev/\(blockResource.bsdName)"),
+              probe.fileSystem.isFSKitCapable else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL), userInfo: [NSLocalizedDescriptionKey: "Unrecognized or unsupported filesystem"]))
+            return
+        }
         let volumeID = FSVolume.Identifier()
-        let volumeName = FSFileName(string: probeResult?.label ?? probeResult?.fileSystem.displayName ?? "Linux Filesystem")
-        let readOnly = !blockResource.isWritable
+        let volumeName = FSFileName(string: probe.label ?? probe.fileSystem.displayName)
+        let readOnly = !blockResource.isWritable || probe.fileSystem.isReadOnlySupported
 
-        if let probe = probeResult, probe.fileSystem.isCowFS {
+        if probe.fileSystem.isCowFS {
             let cowKind: cowfs_kind_t = (probe.fileSystem == .xfs) ? COWFS_KIND_XFS : COWFS_KIND_BTRFS
             let cowVol = CowFSKitVolume(
                 volumeID: volumeID,
@@ -1950,28 +2070,40 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
                 resource: blockResource,
                 readOnly: readOnly
             )
+            guard cowVol.isMounted else {
+                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
+                return
+            }
             self.activeCowVolume = cowVol
             reply(cowVol, nil)
             return
         }
 
-        if let probe = probeResult, probe.fileSystem == .hfs {
+        if probe.fileSystem == .hfs {
             let appleVol = AppleExplorerFSVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,
                 resource: blockResource
             )
+            guard appleVol.isMounted else {
+                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load Classic HFS volume"]))
+                return
+            }
             self.activeAppleVolume = appleVol
             reply(appleVol, nil)
             return
         }
 
-        if let probe = probeResult, probe.fileSystem.isReadOnlySupported {
+        if probe.fileSystem.isReadOnlySupported {
             let legacyVol = LegacyFSVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,
                 resource: blockResource
             )
+            guard legacyVol.isMounted else {
+                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
+                return
+            }
             self.activeLegacyVolume = legacyVol
             reply(legacyVol, nil)
             return
@@ -1983,6 +2115,10 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
             resource: blockResource,
             readOnly: readOnly
         )
+        guard volume.isMounted else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
+            return
+        }
 
         self.activeVolume = volume
         reply(volume, nil)

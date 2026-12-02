@@ -342,11 +342,11 @@ int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *
     out_attrs->gid = inode.i_gid | ((uint32_t)inode.osd2.linux2.l_i_gid_high << 16);
 
     uint64_t size = inode.i_size;
-    if (LINUX_S_ISREG(inode.i_mode) && (ctx->fs->super->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_HUGE_FILE)) {
-        size |= ((uint64_t)inode.i_size_high << 32);
+    if (LINUX_S_ISREG(inode.i_mode)) {
+        size = EXT2_I_SIZE(&inode);
     }
     out_attrs->size = size;
-    out_attrs->alloc_size = (uint64_t)inode.i_blocks * 512;
+    out_attrs->alloc_size = (uint64_t)ext2fs_get_stat_i_blocks(ctx->fs, (struct ext2_inode *)&inode) * 512ULL;
     out_attrs->flags = inode.i_flags;
 
     out_attrs->atime_sec = inode.i_atime;
@@ -354,9 +354,21 @@ int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *
     out_attrs->ctime_sec = inode.i_ctime;
     out_attrs->btime_sec = inode.i_ctime; // fallback birth time
 
-    if (inode.i_extra_isize >= 32) {
-        out_attrs->btime_sec = inode.i_crtime;
-        out_attrs->btime_nsec = inode.i_crtime_extra >> 2;
+    if (inode.i_extra_isize >= 8) {
+        out_attrs->ctime_sec |= ((uint64_t)(inode.i_ctime_extra & 0x3U) << 32);
+        out_attrs->ctime_nsec = (inode.i_ctime_extra >> 2) & 0x3FFFFFFFU;
+    }
+    if (inode.i_extra_isize >= 12) {
+        out_attrs->mtime_sec |= ((uint64_t)(inode.i_mtime_extra & 0x3U) << 32);
+        out_attrs->mtime_nsec = (inode.i_mtime_extra >> 2) & 0x3FFFFFFFU;
+    }
+    if (inode.i_extra_isize >= 16) {
+        out_attrs->atime_sec |= ((uint64_t)(inode.i_atime_extra & 0x3U) << 32);
+        out_attrs->atime_nsec = (inode.i_atime_extra >> 2) & 0x3FFFFFFFU;
+    }
+    if (inode.i_extra_isize >= 24) {
+        out_attrs->btime_sec = inode.i_crtime | ((uint64_t)(inode.i_crtime_extra & 0x3U) << 32);
+        out_attrs->btime_nsec = (inode.i_crtime_extra >> 2) & 0x3FFFFFFFU;
     }
 
     if (LINUX_S_ISDIR(inode.i_mode)) {
@@ -377,9 +389,9 @@ int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, cons
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
-    struct ext2_inode inode;
+    struct ext2_inode_large inode;
     memset(&inode, 0, sizeof(inode));
-    errcode_t err = ext2fs_read_inode(ctx->fs, (ext2_ino_t)ino, &inode);
+    errcode_t err = ext2fs_read_inode_full(ctx->fs, (ext2_ino_t)ino, (struct ext2_inode *)&inode, sizeof(inode));
     if (err) {
         pthread_mutex_unlock(&ctx->lock);
         return -ENOENT;
@@ -397,14 +409,26 @@ int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, cons
         inode.osd2.linux2.l_i_gid_high = (uint16_t)((in_attrs->gid >> 16) & 0xFFFF);
     }
     if (mask & 0x08) { // mtime
-        inode.i_mtime = (uint32_t)in_attrs->mtime_sec;
+        inode.i_mtime = (uint32_t)(in_attrs->mtime_sec & 0xFFFFFFFFULL);
+        if (inode.i_extra_isize >= 12) {
+            inode.i_mtime_extra = ((in_attrs->mtime_nsec & 0x3FFFFFFFU) << 2) |
+                                  ((uint32_t)((in_attrs->mtime_sec >> 32) & 0x3U));
+        }
     }
     if (mask & 0x10) { // atime
-        inode.i_atime = (uint32_t)in_attrs->atime_sec;
+        inode.i_atime = (uint32_t)(in_attrs->atime_sec & 0xFFFFFFFFULL);
+        if (inode.i_extra_isize >= 16) {
+            inode.i_atime_extra = ((in_attrs->atime_nsec & 0x3FFFFFFFU) << 2) |
+                                  ((uint32_t)((in_attrs->atime_sec >> 32) & 0x3U));
+        }
     }
-    inode.i_ctime = (uint32_t)time(NULL);
+    uint64_t now_sec = (uint64_t)time(NULL);
+    inode.i_ctime = (uint32_t)(now_sec & 0xFFFFFFFFULL);
+    if (inode.i_extra_isize >= 8) {
+        inode.i_ctime_extra = (uint32_t)((now_sec >> 32) & 0x3U);
+    }
 
-    err = ext2fs_write_inode(ctx->fs, (ext2_ino_t)ino, &inode);
+    err = ext2fs_write_inode_full(ctx->fs, (ext2_ino_t)ino, (struct ext2_inode *)&inode, sizeof(inode));
     if (err) {
         pthread_mutex_unlock(&ctx->lock);
         return -EIO;
@@ -412,9 +436,16 @@ int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, cons
 
     if (mask & 0x20) { // size / truncate
         ext2_file_t file;
-        if (ext2fs_file_open(ctx->fs, (ext2_ino_t)ino, EXT2_FILE_WRITE, &file) == 0) {
-            ext2fs_file_set_size2(file, (ext2_off64_t)in_attrs->size);
-            ext2fs_file_close(file);
+        err = ext2fs_file_open(ctx->fs, (ext2_ino_t)ino, EXT2_FILE_WRITE, &file);
+        if (err) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -EIO;
+        }
+        errcode_t trunc_err = ext2fs_file_set_size2(file, (ext2_off64_t)in_attrs->size);
+        errcode_t close_err = ext2fs_file_close(file);
+        if (trunc_err || close_err) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -EIO;
         }
     }
 
@@ -494,13 +525,23 @@ int ext4_bridge_read(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t 
         return -EIO;
     }
 
-    unsigned int got = 0;
-    err = ext2fs_file_read(file, buffer, (unsigned int)length, &got);
+    size_t total_got = 0;
+    uint8_t *dst = (uint8_t *)buffer;
+    size_t rem = length;
+    while (rem > 0) {
+        unsigned int chunk = (rem > 0x7FFFF000U) ? 0x7FFFF000U : (unsigned int)rem;
+        unsigned int got = 0;
+        err = ext2fs_file_read(file, dst + total_got, chunk, &got);
+        if (err) break;
+        total_got += got;
+        rem -= got;
+        if (got < chunk) break;
+    }
     ext2fs_file_close(file);
     pthread_mutex_unlock(&ctx->lock);
 
     if (actually_read) {
-        *actually_read = got;
+        *actually_read = total_got;
     }
     return err ? -EIO : 0;
 }
@@ -524,26 +565,36 @@ int ext4_bridge_write(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t
         return -EIO;
     }
 
-    unsigned int written = 0;
-    err = ext2fs_file_write(file, buffer, (unsigned int)length, &written);
-    if (!err && written > 0) {
+    size_t total_written = 0;
+    const uint8_t *src = (const uint8_t *)buffer;
+    size_t rem = length;
+    while (rem > 0) {
+        unsigned int chunk = (rem > 0x7FFFF000U) ? 0x7FFFF000U : (unsigned int)rem;
+        unsigned int written = 0;
+        err = ext2fs_file_write(file, src + total_written, chunk, &written);
+        if (err) break;
+        total_written += written;
+        rem -= written;
+        if (written < chunk) break;
+    }
+    if (!err && total_written > 0) {
         __u64 cur_size = 0;
         if (ext2fs_file_get_lsize(file, &cur_size) == 0) {
-            __u64 end_pos = (__u64)(offset + written);
+            __u64 end_pos = (__u64)(offset + total_written);
             if (end_pos > cur_size) {
-                ext2fs_file_set_size2(file, (ext2_off64_t)end_pos);
+                err = ext2fs_file_set_size2(file, (ext2_off64_t)end_pos);
             }
         }
     }
     ext2fs_file_close(file);
 
-    if (!err && written > 0) {
+    if (!err && total_written > 0) {
         ext2fs_flush2(ctx->fs, 0);
     }
     pthread_mutex_unlock(&ctx->lock);
 
     if (actually_written) {
-        *actually_written = written;
+        *actually_written = total_written;
     }
     return err ? -EIO : 0;
 }
@@ -564,17 +615,23 @@ int ext4_bridge_readlink(ext4_context_t *ctx, uint64_t ino, char *buf, size_t bu
         return -EINVAL;
     }
 
-    size_t len = inode.i_size;
-    if (len >= buflen) len = buflen - 1;
-
     if (ext2fs_inode_data_blocks2(ctx->fs, &inode) == 0) {
-        // Fast symlink: target is directly in i_block
-        memcpy(buf, (char *)inode.i_block, len);
+        // Fast symlink: target is stored inline in i_block (60 bytes max)
+        if (inode.i_size > sizeof(inode.i_block)) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -EIO;
+        }
+        size_t len = inode.i_size;
+        if (len >= buflen) len = buflen - 1;
+        memcpy(buf, (const char *)inode.i_block, len);
         buf[len] = '\0';
         pthread_mutex_unlock(&ctx->lock);
         if (out_len) *out_len = len;
         return 0;
     }
+
+    size_t len = inode.i_size;
+    if (len >= buflen) len = buflen - 1;
 
     // Slow symlink: read block
     ext2_file_t file;
@@ -725,7 +782,32 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
     }
     int src_is_dir = LINUX_S_ISDIR(src_inode.i_mode);
 
+    // Reject moving a directory into itself or any of its descendants
+    if (src_is_dir && old_parent_ino != new_parent_ino) {
+        if ((ext2_ino_t)new_parent_ino == src_ino) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -EINVAL;
+        }
+        ext2_ino_t cur = (ext2_ino_t)new_parent_ino;
+        for (int depth = 0; depth < 4096 && cur != EXT2_ROOT_INO && cur != 0; depth++) {
+            ext2_ino_t parent = 0;
+            if (ext2fs_lookup(ctx->fs, cur, "..", 2, NULL, &parent) != 0) {
+                break;
+            }
+            if (parent == src_ino) {
+                pthread_mutex_unlock(&ctx->lock);
+                return -EINVAL;
+            }
+            if (parent == cur) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
     ext2_ino_t dst_ino = 0;
+    int dst_is_dir = 0;
+    int dst_ft = EXT2_FT_REG_FILE;
     if (ext2fs_lookup(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, (int)strlen(new_name), NULL, &dst_ino) == 0) {
         if (dst_ino == src_ino) {
             pthread_mutex_unlock(&ctx->lock);
@@ -736,7 +818,8 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
             pthread_mutex_unlock(&ctx->lock);
             return -EIO;
         }
-        int dst_is_dir = LINUX_S_ISDIR(dst_inode.i_mode);
+        dst_is_dir = LINUX_S_ISDIR(dst_inode.i_mode);
+        dst_ft = file_type_for_mode(dst_inode.i_mode);
         if (src_is_dir && !dst_is_dir) {
             pthread_mutex_unlock(&ctx->lock);
             return -ENOTDIR;
@@ -750,10 +833,37 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
             return -ENOTEMPTY;
         }
 
+        // Detach destination directory entry first, but DO NOT punch/free dst_ino until src link & unlink succeed
         if (ext2fs_unlink(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, dst_ino, 0)) {
             pthread_mutex_unlock(&ctx->lock);
             return -EIO;
         }
+    }
+
+    int ft = file_type_for_mode(src_inode.i_mode);
+    if (ext2fs_link(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, src_ino, EXT2FS_LINK_EXPAND | ft)) {
+        if (dst_ino != 0) {
+            (void)ext2fs_link(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, dst_ino, EXT2FS_LINK_EXPAND | dst_ft);
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+
+    if (ext2fs_unlink(ctx->fs, (ext2_ino_t)old_parent_ino, old_name, src_ino, 0)) {
+        if (ext2fs_unlink(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, src_ino, 0) == 0) {
+            if (dst_ino != 0) {
+                (void)ext2fs_link(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, dst_ino, EXT2FS_LINK_EXPAND | dst_ft);
+            }
+        } else {
+            // Keep link count consistent if rollback unlink also failed
+            src_inode.i_links_count++;
+            ext2fs_write_inode(ctx->fs, src_ino, &src_inode);
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+
+    if (dst_ino != 0) {
         decrement_inode_links_locked(ctx->fs, dst_ino, 1);
         if (dst_is_dir) {
             struct ext2_inode np_inode;
@@ -762,17 +872,6 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
                 ext2fs_write_inode(ctx->fs, (ext2_ino_t)new_parent_ino, &np_inode);
             }
         }
-    }
-
-    int ft = file_type_for_mode(src_inode.i_mode);
-    if (ext2fs_link(ctx->fs, (ext2_ino_t)new_parent_ino, new_name, src_ino, EXT2FS_LINK_EXPAND | ft)) {
-        pthread_mutex_unlock(&ctx->lock);
-        return -EIO;
-    }
-
-    if (ext2fs_unlink(ctx->fs, (ext2_ino_t)old_parent_ino, old_name, src_ino, 0)) {
-        pthread_mutex_unlock(&ctx->lock);
-        return -EIO;
     }
 
     if (src_is_dir && old_parent_ino != new_parent_ino) {
@@ -796,12 +895,18 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
 }
 
 int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
-    if (!ctx || !ctx->fs || !name || !out_ino) return -EINVAL;
+    if (!ctx || !ctx->fs || !name || !out_ino || name[0] == '\0') return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    ext2_ino_t existing = 0;
+    if (ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &existing) == 0) {
+        pthread_mutex_unlock(&ctx->lock);
+        return -EEXIST;
+    }
+
     ext2_ino_t new_ino = 0;
-    errcode_t err = ext2fs_new_inode(ctx->fs, (ext2_ino_t)parent_ino, LINUX_S_IFREG | mode, NULL, &new_ino);
+    errcode_t err = ext2fs_new_inode(ctx->fs, (ext2_ino_t)parent_ino, LINUX_S_IFREG | (mode & 07777), NULL, &new_ino);
     if (err) {
         pthread_mutex_unlock(&ctx->lock);
         return -ENOSPC;
@@ -836,15 +941,21 @@ int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
 }
 
 int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
-    if (!ctx || !ctx->fs || !name || !out_ino) return -EINVAL;
+    if (!ctx || !ctx->fs || !name || !out_ino || name[0] == '\0') return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    ext2_ino_t existing = 0;
+    if (ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &existing) == 0) {
+        pthread_mutex_unlock(&ctx->lock);
+        return -EEXIST;
+    }
+
     ext2_ino_t new_ino = 0;
     errcode_t err = ext2fs_mkdir(ctx->fs, (ext2_ino_t)parent_ino, 0, name);
     if (err) {
         pthread_mutex_unlock(&ctx->lock);
-        return -EIO;
+        return (err == EXT2_ET_FILE_EXISTS) ? -EEXIST : -EIO;
     }
 
     err = ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &new_ino);
@@ -853,7 +964,12 @@ int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name
         return -EIO;
     }
 
-    (void)mode;
+    struct ext2_inode dir_inode;
+    if (ext2fs_read_inode(ctx->fs, new_ino, &dir_inode) == 0) {
+        dir_inode.i_mode = LINUX_S_IFDIR | (mode & 07777);
+        (void)ext2fs_write_inode(ctx->fs, new_ino, &dir_inode);
+    }
+
     ext2fs_flush2(ctx->fs, 0);
     pthread_mutex_unlock(&ctx->lock);
 

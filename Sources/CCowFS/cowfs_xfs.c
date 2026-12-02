@@ -1203,6 +1203,27 @@ static int xfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, ui
         return rc;
     }
 
+    if (moved.xfs_ft == 2U && old_dir != new_dir) {
+        if (new_dir == moved.ino) {
+            free(odl.ents);
+            return -EINVAL;
+        }
+        uint64_t root_ino = xfs_rw_root_ino(fs);
+        uint64_t cur = new_dir;
+        for (size_t depth = 0; depth < 4096U && cur != root_ino && cur != 0; depth++) {
+            xfs_dir_list_t pdl;
+            if (xfs_load_dir_entries(fs, cur, &pdl) != 0) break;
+            uint64_t parent = pdl.parent_ino;
+            free(pdl.ents);
+            if (parent == moved.ino) {
+                free(odl.ents);
+                return -EINVAL;
+            }
+            if (parent == cur) break;
+            cur = parent;
+        }
+    }
+
     xfs_dir_list_t ndl;
     rc = xfs_load_dir_entries(fs, new_dir, &ndl);
     if (rc != 0) { free(odl.ents); return rc; }
@@ -1222,6 +1243,14 @@ static int xfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, ui
         memmove(&odl.ents[idx], &odl.ents[idx + 1U], (odl.count - idx - 1U) * sizeof(xfs_dent_t));
         odl.count--;
         rc = xfs_save_dir_entries(fs, old_dir, &odl);
+    }
+    if (rc == 0 && moved.xfs_ft == 2U && old_dir != new_dir) {
+        xfs_dir_list_t cdl;
+        if (xfs_load_dir_entries(fs, moved.ino, &cdl) == 0) {
+            cdl.parent_ino = new_dir;
+            (void)xfs_save_dir_entries(fs, moved.ino, &cdl);
+            free(cdl.ents);
+        }
     }
     free(odl.ents);
     free(ndl.ents);

@@ -30,27 +30,28 @@ public enum DiskFormatTool {
     /// Formats a target partition or disk image with specified filesystem options.
     /// Refuses to format internal/protected disks or currently mounted volumes.
     public static func format(target: String, options: FormatOptions) throws -> CommandResult {
-        if MountManager.shared.isTargetMounted(target) {
-            throw MontserratError.mountFailed(target, details: "Volume is currently mounted. Unmount \(target) before formatting.")
+        let normalizedTarget = DiskProbe.normalizeTargetPath(target)
+        if MountManager.shared.isTargetMounted(normalizedTarget) {
+            throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before formatting.")
         }
 
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
+        let isBlockDevice = normalizedTarget.hasPrefix("/dev/")
         if isBlockDevice {
-            let validated = try SafetyPolicy.validateBlockDevice(target: target)
+            let validated = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
             if let vol = validated.volume, vol.isMounted {
-                throw MontserratError.mountFailed(target, details: "Volume is currently mounted. Unmount \(target) before formatting.")
+                throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before formatting.")
             }
         }
 
         switch options.type {
         case .ext2, .ext3, .ext4:
-            return try formatExt(target: target, options: options)
+            return try formatExt(target: normalizedTarget, options: options)
         case .ntfs:
-            return try formatNtfs(target: target, options: options)
+            return try formatNtfs(target: normalizedTarget, options: options)
         case .xfs:
-            return try formatCowFS(target: target, kind: COWFS_KIND_XFS, binaryName: "mkxfs", defaultUnit: 4096, options: options)
+            return try formatCowFS(target: normalizedTarget, kind: COWFS_KIND_XFS, binaryName: "mkxfs", defaultUnit: 4096, options: options)
         case .btrfs:
-            return try formatCowFS(target: target, kind: COWFS_KIND_BTRFS, binaryName: "mkbtrfs", defaultUnit: 16384, options: options)
+            return try formatCowFS(target: normalizedTarget, kind: COWFS_KIND_BTRFS, binaryName: "mkbtrfs", defaultUnit: 16384, options: options)
         default:
             throw MontserratError.unsupportedFileSystem("Formatting as \(options.type.displayName) is not supported.")
         }

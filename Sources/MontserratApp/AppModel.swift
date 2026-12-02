@@ -23,7 +23,7 @@ public final class AppModel: ObservableObject {
     private let mountManager = MountManager.shared
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
     }
 
     public init() {
@@ -75,16 +75,18 @@ public final class AppModel: ObservableObject {
             return false
         }
         #if canImport(Darwin)
+        let normalized = DiskProbe.normalizeTargetPath(target)
         let mode: Int32 = writeAccess ? (R_OK | W_OK) : R_OK
-        return Darwin.access(target, mode) != 0
+        return Darwin.access(normalized, mode) != 0
         #else
         return false
         #endif
     }
 
     private nonisolated static func runPrivilegedCLI(arguments: [String]) throws -> CommandResult {
-        guard let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false) else {
-            throw MontserratError.engineNotFound("montserrat")
+        guard let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false),
+              EngineRegistry.isBinarySafeToExecute(atPath: cliPath, requireRootOwned: false, requireElevatedSafe: true) else {
+            throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
         }
         let command = ([cliPath] + arguments)
             .map { PrivilegeManager.escapeShellArgument($0) }
@@ -222,7 +224,7 @@ public final class AppModel: ObservableObject {
                 await MainActor.run {
                     self.log("Check result for \(target): exit code \(result.exitCode)")
                     self.log(result.details)
-                    self.statusMessage = result.success ? "Filesystem is clean" : "Check found issues"
+                    self.statusMessage = result.wasClean ? "Filesystem is clean" : "Check found issues"
                     self.refresh()
                 }
             } catch {

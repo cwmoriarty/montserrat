@@ -67,7 +67,8 @@ public struct DeviceReader: SuperblockReadable {
 public enum SuperblockProbe {
     /// Probes the raw device or disk image file for known filesystem superblocks
     public static func probe(path: String) -> ProbeResult? {
-        guard let reader = DeviceReader(path: path) else {
+        let normalized = DiskProbe.normalizeTargetPath(path)
+        guard let reader = DeviceReader(path: normalized) else {
             return nil
         }
         defer { reader.close() }
@@ -128,18 +129,28 @@ public enum SuperblockProbe {
 
     // MARK: - ext2/3/4 Backup Superblock Fallback Probe
     private static func probeExtBackup(reader: any SuperblockReadable) -> ProbeResult? {
-        let backupOffsets: [(offset: UInt64, block: UInt64)] = [
-            (33554432, 8192),
-            (134217728, 32768),
-            (402653184, 98304),
-            (8389632, 8193)
+        let backupOffsets: [UInt64] = [
+            33_554_432,
+            134_217_728,
+            402_653_184,
+            8_389_632,
+            25_166_848,
+            100_663_296
         ]
 
-        for candidate in backupOffsets {
-            if let bData = reader.readBytes(offset: candidate.offset, length: 1024), bData.count >= 1024 {
+        for offset in backupOffsets {
+            if let bData = reader.readBytes(offset: offset, length: 1024), bData.count >= 1024 {
                 let bMagic = UInt16(bData[56]) | (UInt16(bData[57]) << 8)
                 if bMagic == 0xEF53 {
-                    return parseExtSuperblock(data: bData, backupBlock: candidate.block)
+                    let logBlockSize = UInt32(bData[24]) |
+                                       (UInt32(bData[25]) << 8) |
+                                       (UInt32(bData[26]) << 16) |
+                                       (UInt32(bData[27]) << 24)
+                    guard logBlockSize <= 6 else { continue }
+                    let blockSize: UInt64 = 1024 << UInt64(logBlockSize)
+                    guard offset % blockSize == 0 else { continue }
+                    let backupBlock = offset / blockSize
+                    return parseExtSuperblock(data: bData, backupBlock: backupBlock)
                 }
             }
         }

@@ -13,15 +13,21 @@ public final class DiskWatcher: @unchecked Sendable {
     }
 
     private var session: DASession?
+    private var scheduledRunLoop: CFRunLoop?
     private var callback: DiskEventCallback?
+    private let lock = NSLock()
 
     public init() {}
 
     public func start(onEvent: @escaping DiskEventCallback) {
         #if canImport(DiskArbitration)
+        lock.lock()
+        defer { lock.unlock() }
         self.callback = onEvent
-        guard let session = DASessionCreate(kCFAllocatorDefault) else { return }
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let runLoop = CFRunLoopGetCurrent() else { return }
         self.session = session
+        self.scheduledRunLoop = runLoop
 
         let context = Unmanaged.passUnretained(self).toOpaque()
 
@@ -45,15 +51,20 @@ public final class DiskWatcher: @unchecked Sendable {
 
         DARegisterDiskAppearedCallback(session, nil, appearedCallback, context)
         DARegisterDiskDisappearedCallback(session, nil, disappearedCallback, context)
-        DASessionScheduleWithRunLoop(session, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+        DASessionScheduleWithRunLoop(session, runLoop, CFRunLoopMode.defaultMode.rawValue)
         #endif
     }
 
     public func stop() {
         #if canImport(DiskArbitration)
+        lock.lock()
+        defer { lock.unlock() }
         if let session = session {
-            DASessionUnscheduleFromRunLoop(session, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+            if let runLoop = scheduledRunLoop ?? CFRunLoopGetCurrent() {
+                DASessionUnscheduleFromRunLoop(session, runLoop, CFRunLoopMode.defaultMode.rawValue)
+            }
             self.session = nil
+            self.scheduledRunLoop = nil
         }
         self.callback = nil
         #endif

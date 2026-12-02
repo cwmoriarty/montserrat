@@ -127,9 +127,10 @@ public enum EngineRegistry {
         let isRunningAsRoot = (geteuid() == 0)
         let isDaemonProcess = (ProcessInfo.processInfo.processName == "montserratd")
         let mustBeRootOwned = requireRootOwned ?? (isRunningAsRoot && isDaemonProcess)
+        let mustBeElevatedSafe = mustBeRootOwned || (isRunningAsRoot && requireRootOwned != false)
 
         var searchDirs: [String] = []
-        if !mustBeRootOwned {
+        if !mustBeRootOwned && !isRunningAsRoot {
             searchDirs.append(contentsOf: customPaths)
         }
 
@@ -199,18 +200,70 @@ public enum EngineRegistry {
             let candidate = "\(dir)/\(name)"
             guard fm.isExecutableFile(atPath: candidate) else { continue }
             let resolved = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path
-            if isBinarySafeToExecute(atPath: resolved, requireRootOwned: mustBeRootOwned) {
+            if isBinarySafeToExecute(
+                atPath: resolved,
+                requireRootOwned: mustBeRootOwned,
+                requireElevatedSafe: mustBeElevatedSafe
+            ) {
                 return resolved
             }
         }
         return nil
     }
 
+    private static let trustedElevatedPrefixes: [String] = [
+        "/Library/Application Support/Montserrat/",
+        "/Library/PrivilegedHelperTools/",
+        "/Applications/Montserrat.app/",
+        "/opt/homebrew/",
+        "/usr/local/",
+        "/usr/bin/",
+        "/bin/",
+        "/usr/sbin/",
+        "/sbin/"
+    ]
+
+    private static func trustedElevatedOwners(for resolvedPath: String) -> Set<uid_t> {
+        var owners: Set<uid_t> = [0]
+        if let execPath = Bundle.main.executableURL?.resolvingSymlinksInPath().path {
+            var execSt = stat()
+            if stat(execPath, &execSt) == 0 {
+                owners.insert(execSt.st_uid)
+            }
+        }
+        if resolvedPath.hasPrefix("/opt/homebrew/") {
+            var brewSt = stat()
+            if stat("/opt/homebrew", &brewSt) == 0 && (brewSt.st_mode & S_IWOTH) == 0 &&
+               ((brewSt.st_mode & S_IWGRP) == 0 || brewSt.st_gid == 0 || brewSt.st_gid == 80) {
+                owners.insert(brewSt.st_uid)
+            }
+        } else if resolvedPath.hasPrefix("/usr/local/") {
+            var brewSt = stat()
+            if stat("/usr/local/Homebrew", &brewSt) == 0 && (brewSt.st_mode & S_IWOTH) == 0 &&
+               ((brewSt.st_mode & S_IWGRP) == 0 || brewSt.st_gid == 0 || brewSt.st_gid == 80) {
+                owners.insert(brewSt.st_uid)
+            }
+        }
+        return owners
+    }
+
+    private static func hasSafeElevatedPermissions(_ st: stat) -> Bool {
+        if (st.st_mode & S_IWOTH) != 0 { return false }
+        if (st.st_mode & S_IWGRP) != 0 && st.st_gid != 0 && st.st_gid != 80 { return false }
+        return true
+    }
+
     /// Validates that an executable file is a regular file, not world-writable,
-    /// and (when required by root daemon execution) owned by root:wheel in a root-owned directory.
-    public static func isBinarySafeToExecute(atPath path: String, requireRootOwned: Bool) -> Bool {
+    /// and (when required by root/daemon execution) resides in a non-group/world-writable hierarchy
+    /// owned by root or a trusted system/Homebrew prefix owner.
+    public static func isBinarySafeToExecute(
+        atPath path: String,
+        requireRootOwned: Bool,
+        requireElevatedSafe: Bool = false
+    ) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         var st = stat()
-        guard stat(path, &st) == 0 else { return false }
+        guard stat(resolved, &st) == 0 else { return false }
 
         // Must be a regular file
         guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
@@ -223,12 +276,37 @@ public enum EngineRegistry {
             guard st.st_uid == 0 else { return false }
             guard (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
 
-            // Parent directory must also be owned by root and not group- or world-writable
-            let parentDir = URL(fileURLWithPath: path).deletingLastPathComponent().path
-            var dirSt = stat()
-            guard stat(parentDir, &dirSt) == 0 else { return false }
-            guard dirSt.st_uid == 0 else { return false }
-            guard (dirSt.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
+            // Every ancestor directory must also be owned by root and not group- or world-writable
+            var dirURL = URL(fileURLWithPath: resolved).deletingLastPathComponent()
+            while true {
+                var dirSt = stat()
+                guard stat(dirURL.path, &dirSt) == 0 else { return false }
+                guard dirSt.st_uid == 0 else { return false }
+                guard (dirSt.st_mode & (S_IWGRP | S_IWOTH)) == 0 else { return false }
+                if dirURL.path == "/" { break }
+                let next = dirURL.deletingLastPathComponent()
+                if next.path == dirURL.path { break }
+                dirURL = next
+            }
+        } else if requireElevatedSafe {
+            guard trustedElevatedPrefixes.contains(where: { resolved.hasPrefix($0) }) else {
+                return false
+            }
+            guard hasSafeElevatedPermissions(st) else { return false }
+            let allowedOwners = trustedElevatedOwners(for: resolved)
+            guard allowedOwners.contains(st.st_uid) else { return false }
+
+            var dirURL = URL(fileURLWithPath: resolved).deletingLastPathComponent()
+            while true {
+                var dirSt = stat()
+                guard stat(dirURL.path, &dirSt) == 0 else { return false }
+                guard allowedOwners.contains(dirSt.st_uid) else { return false }
+                guard hasSafeElevatedPermissions(dirSt) else { return false }
+                if dirURL.path == "/" { break }
+                let next = dirURL.deletingLastPathComponent()
+                if next.path == dirURL.path { break }
+                dirURL = next
+            }
         }
 
         return true

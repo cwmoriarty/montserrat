@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
@@ -130,6 +130,43 @@ struct MontserratCLI {
         """)
     }
 
+    // MARK: - Argument Parsing Helpers
+    static func extractPositionals(from args: [String], valueFlags: Set<String> = []) -> [String] {
+        var result: [String] = []
+        var idx = 0
+        while idx < args.count {
+            let tok = args[idx]
+            if tok == "--" {
+                if idx + 1 < args.count {
+                    result.append(contentsOf: args[(idx + 1)...])
+                }
+                break
+            } else if valueFlags.contains(tok) {
+                idx += 2
+                continue
+            } else if tok.hasPrefix("--"), tok.contains("=") {
+                idx += 1
+                continue
+            } else if !tok.hasPrefix("-") {
+                result.append(tok)
+            }
+            idx += 1
+        }
+        return result
+    }
+
+    static func optionValue(for flag: String, in args: [String]) -> String? {
+        let eqPrefix = "\(flag)="
+        for idx in args.indices {
+            if args[idx] == flag, idx + 1 < args.count {
+                return args[idx + 1]
+            } else if args[idx].hasPrefix(eqPrefix) {
+                return String(args[idx].dropFirst(eqPrefix.count))
+            }
+        }
+        return nil
+    }
+
     // MARK: - Handlers
     static func handleList(args: [String]) throws {
         let includeAll = args.contains("--all")
@@ -178,10 +215,11 @@ struct MontserratCLI {
     }
 
     static func handleProbe(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat probe <disk|file> [--json]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
         let asJson = args.contains("--json")
 
         if let probe = SuperblockProbe.probe(path: target) {
@@ -239,10 +277,11 @@ struct MontserratCLI {
     }
 
     static func handleMount(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args, valueFlags: ["--at", "--timeout", "--backend"]).first else {
             print("Usage: montserrat mount <disk|file> [--read-only] [--at <path>] [--auto-repair] [--allow-unclean] [--allow-other] [--fakeroot]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
 
         let readOnly = args.contains("--read-only") || args.contains("-r")
         let allowUnclean = args.contains("--allow-unclean")
@@ -251,19 +290,19 @@ struct MontserratCLI {
         let fakeroot = args.contains("--fakeroot")
 
         var customMountURL: URL? = nil
-        if let atIdx = args.firstIndex(of: "--at"), atIdx + 1 < args.count {
-            customMountURL = URL(fileURLWithPath: args[atIdx + 1])
+        if let atVal = optionValue(for: "--at", in: args) {
+            customMountURL = URL(fileURLWithPath: atVal)
         }
 
         var timeout: Double = 30.0
-        if let tIdx = args.firstIndex(of: "--timeout"), tIdx + 1 < args.count,
-           let parsedTimeout = Double(args[tIdx + 1]), parsedTimeout > 0 {
+        if let tVal = optionValue(for: "--timeout", in: args),
+           let parsedTimeout = Double(tVal), parsedTimeout > 0 {
             timeout = parsedTimeout
         }
 
         var backend: MountBackendPreference = .auto
-        if let bIdx = args.firstIndex(of: "--backend"), bIdx + 1 < args.count,
-           let parsed = MountBackendPreference(rawValue: args[bIdx + 1].lowercased()) {
+        if let bVal = optionValue(for: "--backend", in: args),
+           let parsed = MountBackendPreference(rawValue: bVal.lowercased()) {
             backend = parsed
         }
 
@@ -293,10 +332,11 @@ struct MontserratCLI {
     }
 
     static func handleUnmount(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat unmount <disk|mountpoint> [--force]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
         let force = args.contains("--force") || args.contains("-f")
 
         print("Unmounting \(target)...")
@@ -305,10 +345,11 @@ struct MontserratCLI {
     }
 
     static func handleEject(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat eject <disk>")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
 
         print("Ejecting \(target)...")
         try MountManager.shared.eject(target: target)
@@ -338,10 +379,11 @@ struct MontserratCLI {
     }
 
     static func handleCheck(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat check <disk|file> [--force]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
         let force = args.contains("--force")
 
         print("Checking filesystem on \(target) (read-only mode)...")
@@ -351,14 +393,16 @@ struct MontserratCLI {
         } else {
             print("Filesystem has errors or requires attention (Exit code: \(res.exitCode)).")
             print(res.details)
+            exit(res.exitCode != 0 ? res.exitCode : 1)
         }
     }
 
     static func handleRepair(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat repair <disk|file> [--force]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
         let force = args.contains("--force")
 
         print("Repairing filesystem on \(target)...")
@@ -372,18 +416,20 @@ struct MontserratCLI {
         } else {
             print("Repair completed with warnings or uncorrected errors (Exit code: \(res.exitCode)).")
             print(res.details)
+            exit(res.exitCode != 0 ? res.exitCode : 1)
         }
     }
 
     static func handleFormat(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
-            print("Usage: montserrat format <disk|file> [--type ext4|ext3|ext2|ntfs] [--label <Name>] [--block-size <size>] [--flash] [--force] [--yes]")
+        guard let rawTarget = extractPositionals(from: args, valueFlags: ["--type", "--label", "--block-size"]).first else {
+            print("Usage: montserrat format <disk|file> [--type ext4|ext3|ext2|ntfs|xfs|btrfs] [--label <Name>] [--block-size <size>] [--flash] [--force] [--yes]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
 
         var type: FileSystemKind = .ext4
-        if let tIdx = args.firstIndex(of: "--type"), tIdx + 1 < args.count {
-            let tStr = args[tIdx + 1].lowercased()
+        if let tVal = optionValue(for: "--type", in: args) {
+            let tStr = tVal.lowercased()
             if tStr == "ext2" { type = .ext2 }
             else if tStr == "ext3" { type = .ext3 }
             else if tStr == "ntfs" { type = .ntfs }
@@ -396,13 +442,13 @@ struct MontserratCLI {
         }
 
         var label = "Montserrat"
-        if let lIdx = args.firstIndex(of: "--label"), lIdx + 1 < args.count {
-            label = args[lIdx + 1]
+        if let lVal = optionValue(for: "--label", in: args) {
+            label = lVal
         }
 
         var blockSize: Int? = 4096
-        if let bIdx = args.firstIndex(of: "--block-size"), bIdx + 1 < args.count,
-           let parsedBs = Int(args[bIdx + 1]) {
+        if let bVal = optionValue(for: "--block-size", in: args),
+           let parsedBs = Int(bVal) {
             blockSize = parsedBs
         }
 
@@ -411,7 +457,7 @@ struct MontserratCLI {
         let isFlash = args.contains("--flash") || args.contains("--sd-card")
 
         // Fail-closed safety validation before prompting so internal disks are rejected immediately
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
+        let isBlockDevice = target.hasPrefix("/dev/")
         if isBlockDevice {
             let validated = try SafetyPolicy.validateBlockDevice(target: target)
             if let vol = validated.volume, vol.isMounted {
@@ -444,14 +490,11 @@ struct MontserratCLI {
     }
 
     static func handleShareNFS(args: [String]) throws {
-        guard let mountPoint = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let mountPoint = extractPositionals(from: args, valueFlags: ["--network"]).first else {
             print("Usage: montserrat share-nfs <mountpoint> [--network <client_or_subnet>] [--alldirs] [--rw]")
             exit(1)
         }
-        var network = "127.0.0.1"
-        if let nIdx = args.firstIndex(of: "--network"), nIdx + 1 < args.count {
-            network = args[nIdx + 1]
-        }
+        let network = optionValue(for: "--network", in: args) ?? "127.0.0.1"
         let allDirs = args.contains("--alldirs")
         let readOnly = !args.contains("--rw")
         print("Exporting \(mountPoint) via macOS nfsd [Network: \(network), Mode: \(readOnly ? "RO" : "RW")]...")
@@ -460,7 +503,7 @@ struct MontserratCLI {
     }
 
     static func handleUnshareNFS(args: [String]) throws {
-        guard let mountPoint = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let mountPoint = extractPositionals(from: args).first else {
             print("Usage: montserrat unshare-nfs <mountpoint>")
             exit(1)
         }
@@ -836,10 +879,11 @@ struct MontserratCLI {
     }
 
     static func handleRecover(args: [String]) throws {
-        guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+        guard let rawTarget = extractPositionals(from: args).first else {
             print("Usage: montserrat recover <disk|file> [--photorec] [--print-command] [--json]")
             exit(1)
         }
+        let target = DiskProbe.normalizeTargetPath(rawTarget)
         let preferPhotoRec = args.contains("--photorec")
         let printOnly = args.contains("--print-command") || isatty(STDIN_FILENO) == 0
         let asJson = args.contains("--json")

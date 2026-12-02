@@ -8,8 +8,47 @@ public enum DiskProbe {
             s = String(s.dropFirst("/dev/r".count))
         } else if s.hasPrefix("/dev/") {
             s = String(s.dropFirst("/dev/".count))
+        } else if s.hasPrefix("rdisk"), isBareBSDDeviceName(s) {
+            s = String(s.dropFirst("r".count))
         }
         return s
+    }
+
+    /// Returns true when `raw` is a bare BSD disk identifier such as `disk4`, `disk4s1`, or `rdisk4s1`.
+    public static func isBareBSDDeviceName(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: Substring
+        if s.hasPrefix("rdisk") {
+            body = s.dropFirst("rdisk".count)
+        } else if s.hasPrefix("disk") {
+            body = s.dropFirst("disk".count)
+        } else {
+            return false
+        }
+        guard let first = body.first, first.isNumber else { return false }
+        var idx = body.startIndex
+        while idx < body.endIndex && body[idx].isNumber {
+            idx = body.index(after: idx)
+        }
+        while idx < body.endIndex {
+            guard body[idx] == "s" else { return false }
+            idx = body.index(after: idx)
+            let sliceStart = idx
+            while idx < body.endIndex && body[idx].isNumber {
+                idx = body.index(after: idx)
+            }
+            if idx == sliceStart { return false }
+        }
+        return true
+    }
+
+    /// Prepends `/dev/` to bare BSD device names (`disk4s1` -> `/dev/disk4s1`) while leaving file paths intact.
+    public static func normalizeTargetPath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isBareBSDDeviceName(trimmed) {
+            return "/dev/\(trimmed)"
+        }
+        return trimmed
     }
 
     /// Extracts the parent whole-disk BSD name from a slice BSD name (e.g. "disk4s1" -> "disk4")

@@ -86,6 +86,7 @@ public final class MountManager: @unchecked Sendable {
             "btrfsfuse",
             "montserrat-mapper",
             "legacyfs-mount",
+            "apple-explorer-mount",
             "squashfuse",
             "erofsfuse",
             "fuseiso",
@@ -130,8 +131,12 @@ public final class MountManager: @unchecked Sendable {
 
     // MARK: - Mount
     public func mount(_ request: MountRequest) throws -> MountRecord {
-        let targetPath = request.target
-        let isBlockDevice = targetPath.hasPrefix("/dev/") || targetPath.hasPrefix("disk")
+        return try performMount(request, appendToLog: false)
+    }
+
+    private func performMount(_ request: MountRequest, appendToLog: Bool) throws -> MountRecord {
+        let targetPath = DiskProbe.normalizeTargetPath(request.target)
+        let isBlockDevice = targetPath.hasPrefix("/dev/")
 
         // 1. Fail-closed safety validation for block devices
         var volInfo: VolumeInfo? = nil
@@ -187,8 +192,13 @@ public final class MountManager: @unchecked Sendable {
                        (isBlockDevice ? URL(fileURLWithPath: targetPath).lastPathComponent : "MontserratDisk")
         let sanitizedLabel = rawLabel
             .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: ":", with: "-")
             .replacingOccurrences(of: ",", with: "_")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let volumeLabel = sanitizedLabel.isEmpty ? "MontserratDisk" : sanitizedLabel
 
@@ -339,9 +349,14 @@ public final class MountManager: @unchecked Sendable {
         process.arguments = engineArgs
         process.standardInput = FileHandle.nullDevice
 
-        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        if !appendToLog || !FileManager.default.fileExists(atPath: logFileURL.path) {
+            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        }
         let logFileHandle = try? FileHandle(forWritingTo: logFileURL)
         if let fh = logFileHandle {
+            if appendToLog {
+                _ = try? fh.seekToEnd()
+            }
             process.standardOutput = fh
             process.standardError = fh
         }
@@ -394,9 +409,14 @@ public final class MountManager: @unchecked Sendable {
             }
 
             if !effectiveReadOnly {
+                if let fh = try? FileHandle(forWritingTo: logFileURL) {
+                    _ = try? fh.seekToEnd()
+                    try? fh.write(contentsOf: Data("\n--- RW mount failed; retrying Read-Only ---\n".utf8))
+                    try? fh.close()
+                }
                 var roReq = request
                 roReq.readOnly = true
-                return try mount(roReq)
+                return try performMount(roReq, appendToLog: true)
             }
 
             let failureReason = processExitedEarly ? "Mount process exited with status \(process.terminationStatus)" : "Mount timed out after \(request.timeout)s"

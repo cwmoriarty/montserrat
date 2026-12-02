@@ -22,7 +22,7 @@ class Montserrat < Formula
     <<~EOS
       Montserrat requires FUSE-T (or macOS 15.4+ FSKit) for mounting user-space filesystems.
       If not already installed, run:
-        brew install --cask macos-fuse-t/cask/fuse-t
+        brew install --cask macos-fuse-t/homebrew-cask/fuse-t
 
       To register and start the background auto-mount daemon:
         sudo montserrat daemon install

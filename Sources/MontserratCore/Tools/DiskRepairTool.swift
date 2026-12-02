@@ -33,31 +33,32 @@ public enum DiskRepairTool {
     /// Runs filesystem check or repair (e2fsck for ext2/3/4, ntfsfix for ntfs).
     /// When autoFix is false, operates strictly in read-only inspection mode (-n).
     public static func repair(target: String, force: Bool = false, autoFix: Bool = true, superblockBlock: UInt64? = nil) throws -> RepairResult {
-        if MountManager.shared.isTargetMounted(target) {
-            throw MontserratError.mountFailed(target, details: "Volume is currently mounted. Unmount \(target) before checking or repairing.")
+        let normalizedTarget = DiskProbe.normalizeTargetPath(target)
+        if MountManager.shared.isTargetMounted(normalizedTarget) {
+            throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before checking or repairing.")
         }
 
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
+        let isBlockDevice = normalizedTarget.hasPrefix("/dev/")
         if isBlockDevice {
-            let validated = try SafetyPolicy.validateBlockDevice(target: target)
+            let validated = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
             if let vol = validated.volume, vol.isMounted {
-                throw MontserratError.mountFailed(target, details: "Volume is currently mounted. Unmount \(target) before checking or repairing.")
+                throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before checking or repairing.")
             }
         }
 
-        let probe = SuperblockProbe.probe(path: target)
+        let probe = SuperblockProbe.probe(path: normalizedTarget)
         let kind = probe?.fileSystem ?? .unknown
         let resolvedSb = superblockBlock ?? probe?.backupSuperblockBlock
 
         switch kind {
         case .ext2, .ext3, .ext4:
-            return try repairExt(target: target, force: force, autoFix: autoFix, superblockBlock: resolvedSb)
+            return try repairExt(target: normalizedTarget, force: force, autoFix: autoFix, superblockBlock: resolvedSb)
         case .ntfs:
-            return try repairNtfs(target: target, autoFix: autoFix)
+            return try repairNtfs(target: normalizedTarget, autoFix: autoFix)
         case .xfs:
-            return try repairCowFS(target: target, kind: COWFS_KIND_XFS, binaryName: "xfsck", force: force, autoFix: autoFix)
+            return try repairCowFS(target: normalizedTarget, kind: COWFS_KIND_XFS, binaryName: "xfsck", force: force, autoFix: autoFix)
         case .btrfs:
-            return try repairCowFS(target: target, kind: COWFS_KIND_BTRFS, binaryName: "btrfsck", force: force, autoFix: autoFix)
+            return try repairCowFS(target: normalizedTarget, kind: COWFS_KIND_BTRFS, binaryName: "btrfsck", force: force, autoFix: autoFix)
         default:
             throw MontserratError.unsupportedFileSystem("Check and repair is not supported for \(kind.displayName).")
         }

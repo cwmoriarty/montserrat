@@ -140,9 +140,11 @@ public enum PrivilegeManager {
             defer { try? FileManager.default.removeItem(at: tempURL) }
             try plistContent.write(to: tempURL, atomically: true, encoding: .utf8)
 
-            copyCommands.append("/usr/bin/install -m 644 -o root -g wheel '\(tempURL.path)' '\(daemonPlistPath)'")
-            copyCommands.append("/bin/launchctl unload '\(daemonPlistPath)' 2>/dev/null || true")
-            copyCommands.append("/bin/launchctl load -w '\(daemonPlistPath)'")
+            let escapedTempPath = escapeShellArgument(tempURL.path)
+            let escapedPlistPath = escapeShellArgument(daemonPlistPath)
+            copyCommands.append("/usr/bin/install -m 644 -o root -g wheel \(escapedTempPath) \(escapedPlistPath)")
+            copyCommands.append("/bin/launchctl unload \(escapedPlistPath) 2>/dev/null || true")
+            copyCommands.append("/bin/launchctl load -w \(escapedPlistPath)")
 
             let fullCmd = copyCommands.joined(separator: " && ")
             let result = try runPrivileged(command: fullCmd)
@@ -155,7 +157,10 @@ public enum PrivilegeManager {
     /// Unloads and uninstalls the launchd daemon and removes staged privileged helper binaries
     public static func uninstallDaemon() throws {
         let supportDir = EngineRegistry.privilegedSupportDir
-        let uninstallCmd = "/bin/launchctl unload -w '\(daemonPlistPath)' 2>/dev/null; rm -f '\(daemonPlistPath)' '\(newsyslogConfPath)'; rm -rf '\(supportDir)'"
+        let escapedPlist = escapeShellArgument(daemonPlistPath)
+        let escapedNewsyslog = escapeShellArgument(newsyslogConfPath)
+        let escapedSupportDir = escapeShellArgument(supportDir)
+        let uninstallCmd = "/bin/launchctl unload -w \(escapedPlist) 2>/dev/null; rm -f \(escapedPlist) \(escapedNewsyslog); rm -rf \(escapedSupportDir)"
         let result = try runPrivileged(command: uninstallCmd)
         guard result.isSuccess else {
             throw MontserratError.commandFailed("uninstallDaemon", exitCode: result.exitCode, output: result.stderr)

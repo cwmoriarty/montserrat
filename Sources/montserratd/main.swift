@@ -7,6 +7,7 @@ import Darwin
 final class MontserratDaemon: @unchecked Sendable {
     private let watcher = DiskWatcher()
     private let mountManager = MountManager.shared
+    private let workerQueue = DispatchQueue(label: "com.cwmoriarty.montserratd.worker", qos: .utility)
     private var isRunning = false
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -50,27 +51,31 @@ final class MontserratDaemon: @unchecked Sendable {
     func start() {
         isRunning = true
 
-        // Reconcile any stale mount entries from previous runs before scanning
-        mountManager.reconcileActiveMounts()
+        // Reconcile any stale mount entries from previous runs and scan connected disks asynchronously
+        workerQueue.async {
+            self.mountManager.reconcileActiveMounts()
+            self.scanAndMountExistingDisks()
+        }
 
-        // Initial scan of connected external disks
-        scanAndMountExistingDisks()
-
-        // Start listening to live DiskArbitration events
+        // Start listening to live DiskArbitration events without blocking the RunLoop
         watcher.start { bsdName, event in
-            switch event {
-            case .appeared:
-                self.handleDiskAppeared(bsdName: bsdName)
-            case .disappeared:
-                self.handleDiskDisappeared(bsdName: bsdName)
-            case .changed:
-                self.mountManager.reconcileActiveMounts()
+            self.workerQueue.async {
+                switch event {
+                case .appeared:
+                    self.handleDiskAppeared(bsdName: bsdName)
+                case .disappeared:
+                    self.handleDiskDisappeared(bsdName: bsdName)
+                case .changed:
+                    self.mountManager.reconcileActiveMounts()
+                }
             }
         }
 
         // Periodic timer to reconcile external unmounts/ejects every 5 seconds
         Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
-            self.mountManager.reconcileActiveMounts()
+            self.workerQueue.async {
+                self.mountManager.reconcileActiveMounts()
+            }
         }
 
         // Periodic log rotation check every hour
