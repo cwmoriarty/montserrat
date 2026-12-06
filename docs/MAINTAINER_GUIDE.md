@@ -145,6 +145,21 @@ To configure Apple ID credentials for automated notarization:
 
 This registers credentials in the macOS Keychain under profile `montserrat-notary` with Team ID `H6PKD5RFCR` and enables automatic submission and stapling during packaging.
 
+To configure GitHub Actions release secrets for Developer ID signing, Apple Notary stapling, and `com.apple.developer.fskit.fsmodule` provisioning:
+
+```bash
+P12_PASSWORD="<export-password>" ./scripts/configure-github-release-secrets.sh \
+  --app-p12 DeveloperIDApp.p12 \
+  --installer-p12 DeveloperIDInstaller.p12 \
+  --notary-key AuthKey_XXXXXXXXXX.p8 \
+  --key-id XXXXXXXXXX \
+  --issuer-id <issuer-uuid> \
+  --profile MontserratFSKit.provisionprofile \
+  --check
+```
+
+Re-run without `--check` to upload all validated secrets to `cwmoriarty/montserrat`.
+
 ### Step 2: Calculate SHA-256 Checksum
 Checksums are automatically produced in `dist/release/checksums.txt`:
 

@@ -34,6 +34,7 @@ public struct BackupBundleInfo: Codable, Sendable {
     public let label: String
     public let hasBackupsDB: Bool
     public let hasAPFSSnapshots: Bool
+    public let canMountReadWrite: Bool
     public let volumes: [BackupVolumeSummary]
     public let snapshots: [BackupSnapshotSummary]
 }
@@ -122,11 +123,11 @@ public final class BackupBundleManager: @unchecked Sendable {
             let openRC: Int32 = target.withCString { cTarget in
                 if let password {
                     return password.withCString { cPass in
-                        var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: cPass)
+                        var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: cPass, writable: 0)
                         return aex_open_path(cTarget, &opts, &fsPtr)
                     }
                 } else {
-                    var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil)
+                    var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 0)
                     return aex_open_path(cTarget, &opts, &fsPtr)
                 }
             }
@@ -150,6 +151,12 @@ public final class BackupBundleManager: @unchecked Sendable {
             }
         }
 
+        let canRW = (cProbe.container_kind == AEX_CONTAINER_RAW) &&
+                    (cProbe.container_encrypted == 0) &&
+                    (cProbe.primary_fs == AEX_FS_HFSPLUS) &&
+                    (cProbe.has_backups_db == 0) &&
+                    canOpenHFSPlusWritable(target: target)
+
         return BackupBundleInfo(
             target: target,
             containerKind: Self.containerKindString(cProbe.container_kind),
@@ -162,9 +169,32 @@ public final class BackupBundleManager: @unchecked Sendable {
             label: primaryLabel.isEmpty ? "MacBackup" : primaryLabel,
             hasBackupsDB: cProbe.has_backups_db != 0,
             hasAPFSSnapshots: cProbe.has_apfs_snapshots != 0,
+            canMountReadWrite: canRW,
             volumes: volumes,
             snapshots: snapshots
         )
+    }
+
+    /// Checks whether `target` is a clean unmounted raw HFS+ volume eligible for opt-in journal-safe read-write mounting.
+    public func canMountReadWrite(target: String) -> Bool {
+        guard let info = try? inspectBackup(target: target) else {
+            return false
+        }
+        return info.canMountReadWrite
+    }
+
+    private func canOpenHFSPlusWritable(target: String) -> Bool {
+        var fsPtr: OpaquePointer?
+        let rc = target.withCString { cTarget in
+            var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 1)
+            return aex_open_path(cTarget, &opts, &fsPtr)
+        }
+        if rc == 0, let fs = fsPtr {
+            let ok = (aex_is_writable(fs) != 0)
+            aex_close(fs)
+            return ok
+        }
+        return false
     }
 
     public func extractBackupPath(
@@ -182,7 +212,8 @@ public final class BackupBundleManager: @unchecked Sendable {
                     partition_index: -1,
                     volume_index: Int32(volumeIndex),
                     snapshot_name: cSnap,
-                    password: cPass
+                    password: cPass,
+                    writable: 0
                 )
                 return aex_open_path(cTarget, &opts, &fsPtr)
             }
@@ -218,9 +249,18 @@ public final class BackupBundleManager: @unchecked Sendable {
         mountPoint: URL? = nil,
         volumeIndex: Int = -1,
         snapshotName: String? = nil,
-        password: String? = nil
+        password: String? = nil,
+        readWrite: Bool = false
     ) throws -> UnlockedContainerSession {
         let info = try inspectBackup(target: target, password: password)
+        if readWrite {
+            guard snapshotName == nil, password == nil, info.canMountReadWrite else {
+                throw MontserratError.mountFailed(
+                    target,
+                    details: "Read-write mode (--rw) is only supported on clean raw HFS+ volumes; APFS, Classic HFS, Time Machine Backups.backupdb, .sparsebundle, and .dmg remain read-only."
+                )
+            }
+        }
 
         guard EngineRegistry.isFuseTInstalled() else {
             throw MontserratError.fuseTNotInstalled
@@ -269,7 +309,8 @@ public final class BackupBundleManager: @unchecked Sendable {
             if password != nil {
                 args.append("--password-stdin")
             }
-            let opts = "ro,volname=\(baseLabel),uid=\(owner.uid),gid=\(owner.gid)"
+            let modeFlag = readWrite ? "rw" : "ro"
+            let opts = "\(modeFlag),volname=\(baseLabel),uid=\(owner.uid),gid=\(owner.gid)"
             args.append(contentsOf: ["-o", opts, target, destURL.path])
 
             let stdinPipe = Pipe()
@@ -311,7 +352,7 @@ public final class BackupBundleManager: @unchecked Sendable {
                 mapperMountPoint: destURL.path,
                 virtualBlockPath: target,
                 pid: proc.processIdentifier,
-                readOnly: true,
+                readOnly: !readWrite,
                 innerFileSystem: info.primaryFileSystem,
                 mountedVolumePoint: destURL.path
             )

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AEX_VERSION "0.2.0"
+#define AEX_VERSION "0.3.0"
 
 typedef enum {
     AEX_CONTAINER_RAW          = 0,
@@ -93,9 +93,11 @@ typedef struct {
     int         volume_index;    /* -1 = auto-select primary/backup volume */
     const char *snapshot_name;   /* NULL = live volume (plus synthetic /Snapshots & /Backups trees) */
     const char *password;        /* Optional passphrase for encrypted .sparsebundle/.dmg or FileVault 2 */
+    int         writable;        /* 0 = read-only (default), 1 = opt-in journal-safe HFS+ read-write */
 } aex_open_options_t;
 
 typedef int (*aex_read_fn)(void *io_ctx, uint64_t offset, size_t length, void *buffer);
+typedef int (*aex_write_fn)(void *io_ctx, uint64_t offset, size_t length, const void *buffer);
 
 /* Return 0 to continue iteration, non-zero to stop early. */
 typedef int (*aex_readdir_cb)(
@@ -127,9 +129,18 @@ int aex_list_volumes_path(const char *path, const char *password, aex_volume_des
 /* Filesystem Open & Traversal API (Classic HFS, HFS+/HFSX + Backups.backupdb, APFS + FileVault 2 + Snapshots) */
 int aex_open_path(const char *path, const aex_open_options_t *opts, aex_t **out_fs);
 int aex_open_io(aex_read_fn read_fn, void *io_ctx, uint64_t size_bytes, const aex_open_options_t *opts, aex_t **out_fs);
+int aex_open_io_rw(
+    aex_read_fn read_fn,
+    aex_write_fn write_fn,
+    void *io_ctx,
+    uint64_t size_bytes,
+    const aex_open_options_t *opts,
+    aex_t **out_fs
+);
 void aex_close(aex_t *fs);
 
 aex_fs_kind_t aex_fs_kind(const aex_t *fs);
+int aex_is_writable(const aex_t *fs);
 const char *aex_volume_name(const aex_t *fs);
 uint64_t aex_root_ino(const aex_t *fs);
 int aex_list_snapshots(aex_t *fs, aex_snapshot_desc_t *out_snaps, size_t max_snaps, size_t *out_count);
@@ -142,6 +153,19 @@ int aex_lookup_path(aex_t *fs, const char *path, uint64_t *out_ino);
 int aex_read(aex_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read);
 int aex_read_rsrc(aex_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read);
 int aex_readlink(aex_t *fs, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len);
+
+/* Opt-in Journal-Safe HFS+ Read-Write Operations (fail closed with -EROFS unless opened writable on clean HFS+) */
+int aex_create(aex_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
+int aex_mkdir(aex_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
+int aex_symlink(aex_t *fs, uint64_t dir_ino, const char *name, const char *target, uint64_t *out_ino);
+int aex_write(aex_t *fs, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *out_written);
+int aex_truncate(aex_t *fs, uint64_t ino, uint64_t new_size);
+int aex_unlink(aex_t *fs, uint64_t dir_ino, const char *name);
+int aex_rmdir(aex_t *fs, uint64_t dir_ino, const char *name);
+int aex_rename(aex_t *fs, uint64_t old_dir_ino, const char *old_name, uint64_t new_dir_ino, const char *new_name);
+int aex_chmod(aex_t *fs, uint64_t ino, uint32_t mode);
+int aex_utimens(aex_t *fs, uint64_t ino, int64_t atime_sec, int64_t mtime_sec);
+int aex_sync(aex_t *fs);
 
 /* Recursive File & Directory Tree Extraction Helper */
 int aex_extract_path(aex_t *fs, const char *src_path, const char *dest_host_path);

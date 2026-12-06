@@ -102,7 +102,12 @@ public enum SuperblockProbe {
             return fatNtfsResult
         }
 
-        // 6. Probe legacy, archival, embedded filesystems, and storage containers via CLegacyFS
+        // 6. Probe HFS+ / HFSX VolumeHeader at offset 1024
+        if let hfspResult = probeHFSPlus(reader: reader) {
+            return hfspResult
+        }
+
+        // 7. Probe legacy, archival, embedded filesystems, and storage containers via CLegacyFS
         if let legacyResult = probeLegacyFS(reader: reader) {
             return legacyResult
         }
@@ -259,15 +264,55 @@ public enum SuperblockProbe {
 
     // MARK: - F2FS Probe
     private static func probeF2FS(reader: any SuperblockReadable) -> ProbeResult? {
-        guard let data = reader.readBytes(offset: 1024, length: 512), data.count >= 512 else {
+        guard let data = reader.readBytes(offset: 1024, length: 640), data.count >= 512 else {
             return nil
         }
 
         // Magic at offset 0: 0xF2F52010 (little endian: 0x10, 0x20, 0xF5, 0xF2)
-        if data[0] == 0x10 && data[1] == 0x20 && data[2] == 0xF5 && data[3] == 0xF2 {
-            return ProbeResult(fileSystem: .f2fs, state: .clean)
+        guard data[0] == 0x10 && data[1] == 0x20 && data[2] == 0xF5 && data[3] == 0xF2 else {
+            return nil
         }
-        return nil
+
+        var uuidStr: String? = nil
+        if data.count >= 124 {
+            let u = formatUUID(data.subdata(in: 108..<124))
+            if u != "00000000-0000-0000-0000-000000000000" {
+                uuidStr = u
+            }
+        }
+        var labelStr: String? = nil
+        if data.count >= 636 {
+            var u16: [UInt16] = []
+            var pos = 124
+            while pos + 1 < 636 {
+                let code = UInt16(data[pos]) | (UInt16(data[pos + 1]) << 8)
+                if code == 0 { break }
+                u16.append(code)
+                pos += 2
+            }
+            if !u16.isEmpty {
+                let decoded = String(utf16CodeUnits: u16, count: u16.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decoded.isEmpty { labelStr = decoded }
+            }
+        }
+        return ProbeResult(fileSystem: .f2fs, state: .clean, label: labelStr, uuid: uuidStr)
+    }
+
+    // MARK: - HFS+ / HFSX Probe
+    private static func probeHFSPlus(reader: any SuperblockReadable) -> ProbeResult? {
+        guard let vh = reader.readBytes(offset: 1024, length: 512), vh.count >= 512 else {
+            return nil
+        }
+        let sig = (UInt16(vh[0]) << 8) | UInt16(vh[1])
+        guard sig == 0x482B || sig == 0x4858 else { return nil } // 'H+' or 'HX'
+        let blockSize = (UInt32(vh[40]) << 24) | (UInt32(vh[41]) << 16) | (UInt32(vh[42]) << 8) | UInt32(vh[43])
+        guard blockSize >= 512 && (blockSize & (blockSize - 1)) == 0 else { return nil }
+
+        let attrs = (UInt32(vh[4]) << 24) | (UInt32(vh[5]) << 16) | (UInt32(vh[6]) << 8) | UInt32(vh[7])
+        let unmounted = (attrs == 0) || ((attrs & 0x00000100) != 0)
+        let inconsistent = (attrs & 0x00000800) != 0
+        let state: FileSystemState = inconsistent ? .needsCheck : (unmounted ? .clean : .needsRecovery)
+        return ProbeResult(fileSystem: .hfsplus, state: state)
     }
 
     // MARK: - Volume Boot Record (NTFS, ExFAT, FAT)

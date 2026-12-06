@@ -69,9 +69,12 @@ jobs:
           fi
 
       - name: Build Universal Package
+        env:
+          NOTARIZE: ${{ secrets.APPLE_NOTARY_KEY_BASE64 != '' && 'true' || 'auto' }}
         run: |
           ARCHS="arm64 x86_64" ./scripts/build.sh
           VERSION="${{ github.ref_name }}" ./scripts/package-release.sh
+          codesign --verify --deep --strict dist/release/Montserrat.app
           tar -czvf "montserrat-universal-${{ github.ref_name }}.tar.gz" -C dist bin engines conf FSKit
 
       - name: Clean Up Ephemeral Signing Artifacts
