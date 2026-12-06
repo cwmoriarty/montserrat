@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LEGACYFS_VERSION "0.3.0"
+#define LEGACYFS_VERSION "0.4.0"
 
 /* Read callback: returns 0 on full read of `length` bytes at `offset`, or positive errno on error. */
 typedef int (*legacyfs_read_fn)(void *io_ctx, uint64_t offset, size_t length, void *buffer);
@@ -132,6 +132,7 @@ size_t legacyfs_supported_formats(const legacyfs_format_desc_t **out_table);
 const legacyfs_format_desc_t *legacyfs_describe_kind(legacyfs_kind_t kind);
 legacyfs_kind_t legacyfs_kind_from_name(const char *name);
 
+/* Superblock and container probing (works on all 37 formats). Returns 0 when recognized, negative errno otherwise. */
 int legacyfs_probe_io(
     legacyfs_read_fn read_fn,
     void *io_ctx,
@@ -140,6 +141,7 @@ int legacyfs_probe_io(
 );
 int legacyfs_probe_path(const char *path, legacyfs_probe_info_t *out_info);
 
+/* Read-only filesystem mount and traversal (works on all Tier 1 formats). Returns 0 on success, negative errno otherwise. */
 int legacyfs_open_io(
     legacyfs_read_fn read_fn,
     void *io_ctx,

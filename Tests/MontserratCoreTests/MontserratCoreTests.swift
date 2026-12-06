@@ -34,23 +34,39 @@ struct MontserratCoreTests {
         #expect(FileSystemKind.udf.isReadOnlySupported)
         #expect(FileSystemKind.udf.isFSKitCapable)
 
-        // Detection-only filesystems must not be marked as mount-supported
+        // Read-only mountable formats via legacyfs v0.4.0 (including F2FS and OpenZFS)
         #expect(!FileSystemKind.f2fs.isSupportedByMontserrat)
+        #expect(FileSystemKind.f2fs.isReadOnlySupported)
+        #expect(FileSystemKind.f2fs.isMountableByMontserrat)
+        #expect(FileSystemKind.f2fs.isFSKitCapable)
+        #expect(!FileSystemKind.f2fs.isDetectionOnly)
+        #expect(FileSystemKind.zfs.isReadOnlySupported)
+        #expect(FileSystemKind.zfs.isMountableByMontserrat)
+        #expect(FileSystemKind.zfs.isFSKitCapable)
+        #expect(!FileSystemKind.zfs.isDetectionOnly)
         #expect(!FileSystemKind.btrfs.isDetectionOnly)
         #expect(!FileSystemKind.xfs.isDetectionOnly)
         #expect(!FileSystemKind.udf.isDetectionOnly)
-        #expect(FileSystemKind.f2fs.isDetectionOnly)
+
+        // Detection-only filesystems must not be marked as mount-supported
+        #expect(FileSystemKind.nilfs2.isDetectionOnly)
+        #expect(!FileSystemKind.nilfs2.isMountableByMontserrat)
+        #expect(FileSystemKind.nilfs2.defaultEngineName == nil)
 
         #expect(FileSystemKind.ext4.defaultEngineName == "fuse2fs")
         #expect(FileSystemKind.ntfs.defaultEngineName == "ntfs-3g")
         #expect(FileSystemKind.btrfs.defaultEngineName == "btrfsfuse")
         #expect(FileSystemKind.xfs.defaultEngineName == "xfsfuse")
         #expect(FileSystemKind.udf.defaultEngineName == "fuse-udf")
+        #expect(FileSystemKind.f2fs.defaultEngineName == "fuse-f2fs")
+        #expect(FileSystemKind.zfs.defaultEngineName == "fuse-zfs")
         #expect(FileSystemKind.hfs.isReadOnlySupported)
         #expect(FileSystemKind.hfs.isFSKitCapable)
         #expect(FileSystemKind.hfs.defaultEngineName == "apple-explorer-mount")
+        #expect(FileSystemKind.hfsplus.supportsOptInReadWrite)
+        #expect(FileSystemKind.hfsplus.isMountableByMontserrat)
+        #expect(FileSystemKind.hfsplus.defaultEngineName == "apple-explorer-mount")
         #expect(FileSystemKind.linuxRaid.isGuidedContainer)
-        #expect(FileSystemKind.f2fs.defaultEngineName == nil)
     }
 
     @Test("Verify Safety Policy protects internal disks and synthesized APFS containers")
@@ -484,13 +500,16 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.3.0")
+        #expect(ver == "0.4.0")
+        #expect(String(cString: aex_version()) == "0.3.0")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
         let count = legacyfs_supported_formats(&tablePtr)
         #expect(count >= 37)
         #expect(tablePtr != nil)
-        #expect(EngineRegistry.legacyFSDriverAliases.count == 13)
+        #expect(EngineRegistry.legacyFSDriverAliases.count == 15)
+        #expect(EngineRegistry.legacyFSDriverAliases.contains("fuse-f2fs"))
+        #expect(EngineRegistry.legacyFSDriverAliases.contains("fuse-zfs"))
     }
 
     @Test("Verify read-only legacyfs tier, upstream-first engine candidates, and container flags")
@@ -1260,5 +1279,57 @@ struct MontserratCoreTests {
             #expect(cowfs_mdraid_pread(raid, UInt64(chunkBytes + 128), secretOnDisk1.count, &recovered) == 0)
             #expect(recovered == secretOnDisk1)
         }
+    }
+
+    @Test("Verify HFS+ opt-in read-write eligibility and fail-closed rejection on APFS")
+    func testHFSPlusOptInReadWriteEligibility() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("montserrat-hfsp-rw-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jhfsPath = dir.appendingPathComponent("clean_jhfs.dmg").path
+        let hdiRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
+            "create", "-size", "16m", "-layout", "NONE", "-fs", "JHFS+",
+            "-volname", "TestHFSPlusRW", "-type", "UDIF", "-ov", jhfsPath
+        ])
+        if hdiRes.isSuccess {
+            let probe = SuperblockProbe.probe(path: jhfsPath)
+            #expect(probe?.fileSystem == .hfsplus)
+            let info = try BackupBundleManager.shared.inspectBackup(target: jhfsPath)
+            #expect(info.primaryFileSystem == "HFS+")
+            #expect(info.canMountReadWrite == true)
+            #expect(BackupBundleManager.shared.canMountReadWrite(target: jhfsPath) == true)
+        }
+
+        let apfsPath = dir.appendingPathComponent("readonly_apfs.dmg").path
+        let apfsRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
+            "create", "-size", "16m", "-layout", "NONE", "-fs", "APFS",
+            "-volname", "TestAPFSRO", "-type", "UDIF", "-ov", apfsPath
+        ])
+        if apfsRes.isSuccess {
+            let info = try BackupBundleManager.shared.inspectBackup(target: apfsPath)
+            #expect(info.primaryFileSystem == "APFS")
+            #expect(info.canMountReadWrite == false)
+            #expect(throws: MontserratError.self) {
+                _ = try BackupBundleManager.shared.mountBackup(target: apfsPath, readWrite: true)
+            }
+        }
+    }
+
+    @Test("Verify configure-github-release-secrets.sh help and fail-closed validation")
+    func testReleaseSecretsScriptValidation() throws {
+        let scriptPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("scripts/configure-github-release-secrets.sh").path
+        #expect(FileManager.default.isExecutableFile(atPath: scriptPath))
+
+        let helpRes = try CommandRunner.run("/bin/bash", arguments: [scriptPath, "--help"])
+        #expect(helpRes.isSuccess)
+        #expect(helpRes.stdout.contains("--check"))
+
+        let badRes = try CommandRunner.run("/bin/bash", arguments: [scriptPath, "--check", "--app-p12", "/nonexistent/cert.p12"])
+        #expect(!badRes.isSuccess)
     }
 }

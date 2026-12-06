@@ -1128,18 +1128,20 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     }
 }
 
-/// Read-only FSKit Volume backed by CAppleExplorer (Classic HFS, HFS+ Backups.backupdb, and APFS Snapshots)
+/// FSKit Volume backed by CAppleExplorer (Classic HFS, HFS+ Backups.backupdb, APFS Snapshots, and opt-in HFS+ RW)
 @available(macOS 15.4, *)
 public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, @unchecked Sendable {
     private var aexHandle: OpaquePointer?
     private var ioBridge: FSBlockDeviceIOBridge?
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
+    public let isReadOnly: Bool
     public var isMounted: Bool { aexHandle != nil }
 
-    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource) {
+    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource, readOnly: Bool = true) {
         self.blockResource = resource
         self.rawDevicePath = "/dev/\(resource.bsdName)"
+        self.isReadOnly = readOnly || !resource.isWritable
         super.init(volumeID: volumeID, volumeName: volumeName)
         _ = openViaResource(resource)
     }
@@ -1160,9 +1162,21 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
             return 0
         }
 
+        let writeFn: aex_write_fn = { rawCtx, offset, length, buffer in
+            guard let rawCtx, let buffer else { return Int32(-EINVAL) }
+            let box = Unmanaged<FSBlockDeviceIOBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+            return box.writeBytes(offset: offset, buffer: buffer, length: length)
+        }
+
         var handle: OpaquePointer?
-        var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil)
-        let rc = aex_open_io(readFn, ctxPtr, totalBytes, &opts, &handle)
+        let rc: Int32
+        if isReadOnly {
+            var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 0)
+            rc = aex_open_io(readFn, ctxPtr, totalBytes, &opts, &handle)
+        } else {
+            var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 1)
+            rc = aex_open_io_rw(readFn, writeFn, ctxPtr, totalBytes, &opts, &handle)
+        }
         if rc == 0 {
             self.ioBridge = bridge
             self.aexHandle = handle
@@ -1228,7 +1242,14 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         reply()
     }
 
-    public func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) { reply(nil) }
+    public func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
+        guard let h = aexHandle, !isReadOnly else {
+            reply(nil)
+            return
+        }
+        let rc = aex_sync(h)
+        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+    }
     public func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) { reply(nil) }
     public var maximumLinkCount: Int { 65000 }
     public var maximumNameLength: Int { 255 }
@@ -1260,19 +1281,115 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        guard let nameStr = name.string, !nameStr.isEmpty else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        var outIno: UInt64 = 0
+        let rc: Int32
+        if type == .directory {
+            let mode = newAttributes.isValid(.mode) ? newAttributes.mode : 0o755
+            rc = nameStr.withCString { aex_mkdir(h, dirIno, $0, mode, &outIno) }
+        } else {
+            let mode = newAttributes.isValid(.mode) ? newAttributes.mode : 0o644
+            rc = nameStr.withCString { aex_create(h, dirIno, $0, mode, &outIno) }
+        }
+        if rc == 0 {
+            reply(Ext4FSItem(inodeNumber: outIno, itemType: type == .directory ? 2 : 1), name, nil)
+        } else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+        }
     }
+
     public func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, linkContents contents: FSFileName, replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        guard let nameStr = name.string, !nameStr.isEmpty, let targetStr = contents.string else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        var outIno: UInt64 = 0
+        let rc = nameStr.withCString { cName in
+            targetStr.withCString { cTarget in
+                aex_symlink(h, dirIno, cName, cTarget, &outIno)
+            }
+        }
+        if rc == 0 {
+            reply(Ext4FSItem(inodeNumber: outIno, itemType: 3), name, nil)
+        } else {
+            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+        }
     }
+
     public func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
-        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(isReadOnly ? EROFS : ENOTSUP)))
     }
+
     public func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName, to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
-        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        guard let oldName = sourceName.string, !oldName.isEmpty,
+              let newName = destinationName.string, !newName.isEmpty else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        let oldDir = (sourceDirectory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        let newDir = (destinationDirectory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        let rc = oldName.withCString { cOld in
+            newName.withCString { cNew in
+                aex_rename(h, oldDir, cOld, newDir, cNew)
+            }
+        }
+        reply(rc == 0 ? destinationName : nil, rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
     }
+
     public func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        guard let nameStr = name.string, !nameStr.isEmpty else {
+            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        var isDir = ((item as? Ext4FSItem)?.itemType == 2)
+        if !isDir, let itemIno = (item as? Ext4FSItem)?.inodeNumber {
+            var cAttr = aex_attr_t()
+            if aex_getattr(h, itemIno, &cAttr) == 0 && cAttr.ftype == AEX_FT_DIR {
+                isDir = true
+            }
+        }
+        let rc = nameStr.withCString { cName in
+            isDir ? aex_rmdir(h, dirIno, cName) : aex_unlink(h, dirIno, cName)
+        }
+        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
     }
 
     public func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
@@ -1291,7 +1408,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         attrs.fileID = FSItem.Identifier(rawValue: cAttr.ino) ?? .invalid
         attrs.uid = cAttr.uid
         attrs.gid = cAttr.gid
-        attrs.mode = cAttr.mode & ~UInt32(0o222)
+        attrs.mode = isReadOnly ? (cAttr.mode & ~UInt32(0o222)) : cAttr.mode
         attrs.size = cAttr.size
         attrs.allocSize = ((cAttr.size + 4095) / 4096) * 4096
         attrs.linkCount = max(cAttr.nlink, 1)
@@ -1308,7 +1425,38 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
-        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        let ino = (item as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        var consumed: FSItem.Attribute = []
+        if newAttributes.isValid(.mode) {
+            let rc = aex_chmod(h, ino, newAttributes.mode)
+            if rc != 0 { reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc))); return }
+            consumed.insert(.mode)
+        }
+        if newAttributes.isValid(.modifyTime) || newAttributes.isValid(.accessTime) {
+            let at = newAttributes.isValid(.accessTime) ? Int64(newAttributes.accessTime.tv_sec) : 0
+            let mt = newAttributes.isValid(.modifyTime) ? Int64(newAttributes.modifyTime.tv_sec) : 0
+            let rc = aex_utimens(h, ino, at, mt)
+            if rc != 0 { reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc))); return }
+            if newAttributes.isValid(.accessTime) { consumed.insert(.accessTime) }
+            if newAttributes.isValid(.modifyTime) { consumed.insert(.modifyTime) }
+        }
+        if newAttributes.isValid(.size) {
+            let rc = aex_truncate(h, ino, newAttributes.size)
+            if rc != 0 { reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc))); return }
+            consumed.insert(.size)
+        }
+        if !consumed.isEmpty {
+            newAttributes.consumedAttributes = consumed
+        }
+        getAttributes(FSItem.GetAttributesRequest(), of: item, replyHandler: reply)
     }
 
     private final class AEXDirPackContext {
@@ -1414,7 +1562,36 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func write(contents: Data, to item: FSItem, at offset: off_t, replyHandler reply: @escaping @Sendable (Int, (any Error)?) -> Void) {
-        reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+        guard let h = aexHandle else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard !isReadOnly else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
+            return
+        }
+        guard offset >= 0 else {
+            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
+            return
+        }
+        if contents.isEmpty {
+            reply(0, nil)
+            return
+        }
+        let ino = (item as? Ext4FSItem)?.inodeNumber ?? aex_root_ino(h)
+        var written = 0
+        let rc = contents.withUnsafeBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.baseAddress else { return -EINVAL }
+            var outW = 0
+            let r = aex_write(h, ino, UInt64(offset), contents.count, base, &outW)
+            written = outW
+            return r
+        }
+        if rc == 0 {
+            reply(written, nil)
+        } else {
+            reply(written, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+        }
     }
 }
 
@@ -2079,14 +2256,24 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
             return
         }
 
-        if probe.fileSystem == .hfs {
-            let appleVol = AppleExplorerFSVolume(
+        if probe.fileSystem == .hfs || probe.fileSystem == .hfsplus {
+            let wantReadOnly = (probe.fileSystem == .hfs) ? true : readOnly
+            var appleVol = AppleExplorerFSVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,
-                resource: blockResource
+                resource: blockResource,
+                readOnly: wantReadOnly
             )
+            if !appleVol.isMounted && !wantReadOnly {
+                appleVol = AppleExplorerFSVolume(
+                    volumeID: volumeID,
+                    volumeName: volumeName,
+                    resource: blockResource,
+                    readOnly: true
+                )
+            }
             guard appleVol.isMounted else {
-                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load Classic HFS volume"]))
+                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
                 return
             }
             self.activeAppleVolume = appleVol

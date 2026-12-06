@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.3.0"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
@@ -109,6 +109,7 @@ struct MontserratCLI {
           --allow-unclean                  Mount even if journal replay or fsck is needed
           --allow-other                    Allow other local macOS user accounts to access the mount
           --fakeroot                       Enable ext4 fakeroot ownership mapping
+          --rw                             Opt in to journal-safe read-write on clean HFS+ volumes
           --timeout <seconds>              Mount timeout in seconds (default: 30)
 
         Format Options:
@@ -288,6 +289,7 @@ struct MontserratCLI {
         let autoRepair = args.contains("--auto-repair")
         let allowOther = args.contains("--allow-other")
         let fakeroot = args.contains("--fakeroot")
+        let hfsPlusRW = args.contains("--rw")
 
         var customMountURL: URL? = nil
         if let atVal = optionValue(for: "--at", in: args) {
@@ -315,6 +317,7 @@ struct MontserratCLI {
             autoRepair: autoRepair,
             allowOther: allowOther,
             fakeroot: fakeroot,
+            enableHFSPlusReadWrite: hfsPlusRW,
             timeout: timeout
         )
 

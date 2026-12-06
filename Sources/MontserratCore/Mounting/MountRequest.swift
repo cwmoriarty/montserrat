@@ -16,6 +16,7 @@ public struct MountRequest: Sendable {
     public var autoRepair: Bool
     public var allowOther: Bool
     public var fakeroot: Bool
+    public var enableHFSPlusReadWrite: Bool
     public var timeout: Double
     public var cacheSize: String
     public var noAtime: Bool
@@ -31,6 +32,7 @@ public struct MountRequest: Sendable {
         autoRepair: Bool = false,
         allowOther: Bool = false,
         fakeroot: Bool = false,
+        enableHFSPlusReadWrite: Bool = false,
         timeout: Double = 30.0,
         cacheSize: String = "128M",
         noAtime: Bool = true,
@@ -45,6 +47,7 @@ public struct MountRequest: Sendable {
         self.autoRepair = autoRepair
         self.allowOther = allowOther
         self.fakeroot = fakeroot
+        self.enableHFSPlusReadWrite = enableHFSPlusReadWrite
         self.timeout = timeout
         self.cacheSize = cacheSize
         self.noAtime = noAtime

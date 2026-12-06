@@ -65,7 +65,7 @@ public enum EngineRegistry {
     /// Privileged root-owned directory where the daemon and helper engines are staged.
     public static let privilegedSupportDir = "/Library/Application Support/Montserrat"
 
-    /// Read-only FUSE driver aliases backed by `legacyfs-mount` (legacyfs v0.2.0).
+    /// Read-only FUSE driver aliases backed by `legacyfs-mount` (legacyfs v0.4.0).
     public static let legacyFSDriverAliases: [String] = [
         "fuse-reiserfs",
         "fuse-minix",
@@ -79,7 +79,9 @@ public enum EngineRegistry {
         "fuse-sysv",
         "fuse-btrfs",
         "fuse-xfs",
-        "fuse-udf"
+        "fuse-udf",
+        "fuse-f2fs",
+        "fuse-zfs"
     ]
 
     /// Discovers paths for all available filesystem engines

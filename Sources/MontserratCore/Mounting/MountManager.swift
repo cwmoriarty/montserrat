@@ -163,7 +163,18 @@ public final class MountManager: @unchecked Sendable {
             throw MontserratError.unsupportedFileSystem(fsKind.displayName)
         }
 
-        let effectiveReadOnly = request.readOnly || fsKind.isReadOnlySupported
+        let effectiveReadOnly: Bool
+        if fsKind.supportsOptInReadWrite {
+            effectiveReadOnly = request.readOnly || !request.enableHFSPlusReadWrite
+            if !effectiveReadOnly && !BackupBundleManager.shared.canMountReadWrite(target: targetPath) {
+                throw MontserratError.mountFailed(
+                    targetPath,
+                    details: "HFS+ read-write mounting requires a clean unmounted raw HFS+ volume without Backups.backupdb. Remove --rw to mount read-only."
+                )
+            }
+        } else {
+            effectiveReadOnly = request.readOnly || fsKind.isReadOnlySupported
+        }
         let fsState = probeResult?.state ?? volInfo?.fileSystem.state ?? .unknown
         let isUnclean = (fsState == .needsRecovery || fsState == .needsCheck || fsState == .backupSuperblockRecoverable)
         if !effectiveReadOnly && !request.allowUnclean && isUnclean {
@@ -339,7 +350,7 @@ public final class MountManager: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: enginePath)
         var engineArgs: [String] = []
         let resolvedBinaryName = URL(fileURLWithPath: enginePath).lastPathComponent
-        if fsKind.isExt || fsKind.isCowFS || fsKind.isReadOnlySupported {
+        if fsKind.isExt || fsKind.isCowFS || fsKind.isReadOnlySupported || fsKind.supportsOptInReadWrite {
             engineArgs.append("-f")
         }
         if resolvedBinaryName == "legacyfs-mount", let fmtFlag = fsKind.legacyFSFormatFlag {

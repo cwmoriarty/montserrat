@@ -139,7 +139,18 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
     /// True for legacy and archival filesystems supported in read-only mode via upstream FUSE, legacyfs, or apple-explorer.
     public var isReadOnlySupported: Bool {
         switch self {
-        case .reiserfs, .minix, .cramfs, .romfs, .iso9660, .squashfs, .erofs, .ufs, .jfs, .sysv, .udf, .hfs:
+        case .reiserfs, .minix, .cramfs, .romfs, .iso9660, .squashfs, .erofs,
+             .ufs, .jfs, .sysv, .udf, .hfs, .f2fs, .zfs:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True for filesystems that mount read-only by default in Montserrat and support opt-in journal-safe `--rw` mounting.
+    public var supportsOptInReadWrite: Bool {
+        switch self {
+        case .hfsplus:
             return true
         default:
             return false
@@ -148,7 +159,7 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
 
     /// True for any filesystem Montserrat can mount (either read-write or read-only).
     public var isMountableByMontserrat: Bool {
-        isSupportedByMontserrat || isReadOnlySupported
+        isSupportedByMontserrat || isReadOnlySupported || supportsOptInReadWrite
     }
 
     /// True for encrypted or pooled containers with guided unlock/activation workflows in Montserrat.
@@ -175,9 +186,9 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
     /// without attempting to mount directly as a raw filesystem.
     public var isDetectionOnly: Bool {
         switch self {
-        case .f2fs, .reiser4, .nilfs2, .gfs2, .ocfs2, .bcachefs,
+        case .reiser4, .nilfs2, .gfs2, .ocfs2, .bcachefs,
              .befs, .hpfs, .affs, .refs, .wbfs, .fatx, .qnx4, .qnx6,
-             .jffs2, .ubifs, .zfs, .vmfs, .luks1, .luks2, .lvm2, .linuxRaid, .linuxSwap:
+             .jffs2, .ubifs, .vmfs, .luks1, .luks2, .lvm2, .linuxRaid, .linuxSwap:
             return true
         default:
             return false
@@ -218,7 +229,11 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
             return ["fuse-jfs", "legacyfs-mount"]
         case .sysv:
             return ["fuse-sysv", "legacyfs-mount"]
-        case .hfs:
+        case .f2fs:
+            return ["fuse-f2fs", "legacyfs-mount"]
+        case .zfs:
+            return ["fuse-zfs", "legacyfs-mount"]
+        case .hfs, .hfsplus:
             return ["apple-explorer-mount"]
         default:
             return []
@@ -231,7 +246,7 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
 
     /// True if native Apple FSKit extension `MontserratFSKit` can mount this filesystem directly on macOS 15.4+.
     public var isFSKitCapable: Bool {
-        isExt || isCowFS || isReadOnlySupported
+        isExt || isCowFS || isReadOnlySupported || supportsOptInReadWrite
     }
 
     /// Explicit `-t <format>` argument when invoking `legacyfs-mount`.
@@ -250,6 +265,8 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
         case .btrfs: return "btrfs"
         case .xfs: return "xfs"
         case .udf: return "udf"
+        case .f2fs: return "f2fs"
+        case .zfs: return "zfs"
         default: return nil
         }
     }

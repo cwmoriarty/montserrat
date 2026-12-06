@@ -11,7 +11,7 @@
 
 Native read-write ext4, Linux and NTFS filesystem mounting tool for macOS 13+ (Ventura, Sonoma, Sequoia, and later — Apple Silicon and Intel). 
 
-Montserrat provides a user-space, KEXT-free filesystem toolchain for macOS. It mounts ext2, ext3, ext4, XFS, Btrfs, and NTFS read-write (via native **Apple FSKit** on macOS 15.4+ or **FUSE-T** on macOS 13+), mounts 12 archival, optical, and Classic HFS formats read-only and identifies 37+ filesystems and storage containers via **[legacyfs](https://github.com/cwmoriarty/legacyfs)** and **[apple-explorer](https://github.com/cwmoriarty/apple-explorer)**, mounts `.sparsebundle` / `.backupbundle` archives, `Backups.backupdb` Time Machine drives, and APFS snapshot timelines, unlocks LUKS1 and LUKS2 (`PBKDF2` and `Argon2id`) encrypted drives, assembles single- and multi-disk LVM2 volume groups and Linux `mdadm` RAID-0/1/5 arrays (including degraded single-disk parity recovery), and provides one-click diagnostic recovery handoff to **[TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG)**.
+Montserrat provides a user-space, KEXT-free filesystem toolchain for macOS. It mounts ext2, ext3, ext4, XFS, Btrfs, and NTFS read-write (via native **Apple FSKit** on macOS 15.4+ or **FUSE-T** on macOS 13+), supports opt-in journal-safe **HFS+** read-write mounting (`--rw`), mounts 15 archival, Linux, optical, and Classic HFS formats (including **F2FS** and **OpenZFS**) read-only and identifies 37+ filesystems and storage containers via **[legacyfs](https://github.com/cwmoriarty/legacyfs)** and **[apple-explorer](https://github.com/cwmoriarty/apple-explorer)**, mounts `.sparsebundle` / `.backupbundle` archives, `Backups.backupdb` Time Machine drives, and APFS snapshot timelines, unlocks LUKS1 and LUKS2 (`PBKDF2` and `Argon2id`) encrypted drives, assembles single- and multi-disk LVM2 volume groups and Linux `mdadm` RAID-0/1/5 arrays (including degraded single-disk parity recovery), and provides one-click diagnostic recovery handoff to **[TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG)**.
 
 It is a modern solution, whose goal is to make technical and functional improvements to alternatives: macFUSE, fuse-ext2, e2fsprogs, and legacy commercial solutions (DiskInternals or Paragon).
 I am being careful with my wording here, see legal notice below.
@@ -70,9 +70,10 @@ montserrat list
 # Inspect device superblock
 montserrat probe /dev/disk4s1
 
-# Manual mount
+# Manual mount (including F2FS/OpenZFS read-only or opt-in --rw on clean HFS+)
 sudo montserrat mount /dev/disk4s1
 sudo montserrat mount /dev/disk4s1 --read-only
+sudo montserrat mount /dev/disk4s1 --rw
 
 # Filesystem check and repair (supports backup superblock recovery)
 sudo montserrat check /dev/disk4s1

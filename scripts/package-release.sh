@@ -213,6 +213,10 @@ if [ -d "$APP_CONTENTS/PlugIns/MontserratFSKit.appex" ]; then
     fi
     if [ -n "$SIGNING_IDENTITY" ] && [ -f "$APPEX_PATH/Contents/embedded.provisionprofile" ] && [ -f "$FSKIT_ENTITLEMENTS" ]; then
         codesign --force --options runtime --entitlements "$FSKIT_ENTITLEMENTS" --sign "$SIGNING_IDENTITY" "$APPEX_PATH"
+        if ! codesign -d --entitlements :- "$APPEX_PATH" 2>/dev/null | grep -q "com.apple.developer.fskit.fsmodule"; then
+            echo "Error: Signed FSKit extension is missing com.apple.developer.fskit.fsmodule entitlement." >&2
+            exit 1
+        fi
     else
         sign_binary "$APPEX_PATH"
     fi
@@ -290,16 +294,24 @@ fi
 if [ "$should_notarize" = "true" ]; then
     echo "==> Submitting DMG to Apple Notary Service (profile: $KEYCHAIN_PROFILE)..."
     if xcrun notarytool submit "$DMG_OUTPUT" --keychain-profile "$KEYCHAIN_PROFILE" --wait; then
-        echo "==> Stapling notarization ticket to DMG..."
+        echo "==> Stapling and validating notarization ticket on DMG..."
         xcrun stapler staple "$DMG_OUTPUT"
+        xcrun stapler validate "$DMG_OUTPUT"
+    elif [ "$NOTARIZE" = "true" ]; then
+        echo "Error: Notarization of DMG failed." >&2
+        exit 1
     else
         echo "Warning: Notarization of DMG reported issues."
     fi
 
     echo "==> Submitting PKG to Apple Notary Service (profile: $KEYCHAIN_PROFILE)..."
     if xcrun notarytool submit "$PKG_OUTPUT" --keychain-profile "$KEYCHAIN_PROFILE" --wait; then
-        echo "==> Stapling notarization ticket to PKG..."
+        echo "==> Stapling and validating notarization ticket on PKG..."
         xcrun stapler staple "$PKG_OUTPUT"
+        xcrun stapler validate "$PKG_OUTPUT"
+    elif [ "$NOTARIZE" = "true" ]; then
+        echo "Error: Notarization of PKG failed." >&2
+        exit 1
     else
         echo "Warning: Notarization of PKG reported issues."
     fi

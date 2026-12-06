@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.3.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.4</string>
     <key>EXAppExtensionAttributes</key>
@@ -123,6 +123,21 @@
                 <string>btrfsck</string>
                 <key>FSVerificationExecutable</key>
                 <string>btrfsck</string>
+            </dict>
+            <key>F2FS</key>
+            <dict>
+                <key>FSName</key>
+                <string>Linux F2FS</string>
+            </dict>
+            <key>OpenZFS</key>
+            <dict>
+                <key>FSName</key>
+                <string>OpenZFS</string>
+            </dict>
+            <key>HFSPlus</key>
+            <dict>
+                <key>FSName</key>
+                <string>Apple HFS+</string>
             </dict>
             <key>LegacyFS</key>
             <dict>
