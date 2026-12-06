@@ -98,7 +98,7 @@ fi
 command -v gh >/dev/null || die "GitHub CLI (gh) is required"
 echo "==> Uploading ${#NAMES[@]} secrets to $REPO"
 for i in "${!NAMES[@]}"; do
-    printf '%s' "${VALUES[$i]}" | gh secret set "${NAMES[$i]}" --repo "$REPO" --body -
+    printf '%s' "${VALUES[$i]}" | gh secret set "${NAMES[$i]}" --repo "$REPO"
     ok "${NAMES[$i]}"
 done
 echo "==> Done. Tag a release (git tag vX.Y.Z && git push origin vX.Y.Z) to run signed packaging."
