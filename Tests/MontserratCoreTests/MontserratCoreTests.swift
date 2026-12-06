@@ -34,7 +34,7 @@ struct MontserratCoreTests {
         #expect(FileSystemKind.udf.isReadOnlySupported)
         #expect(FileSystemKind.udf.isFSKitCapable)
 
-        // Read-only mountable formats via legacyfs v0.4.0 (including F2FS and OpenZFS)
+        // Read-only mountable formats via legacyfs v0.5.0 (including F2FS, OpenZFS, and Bcachefs)
         #expect(!FileSystemKind.f2fs.isSupportedByMontserrat)
         #expect(FileSystemKind.f2fs.isReadOnlySupported)
         #expect(FileSystemKind.f2fs.isMountableByMontserrat)
@@ -44,6 +44,12 @@ struct MontserratCoreTests {
         #expect(FileSystemKind.zfs.isMountableByMontserrat)
         #expect(FileSystemKind.zfs.isFSKitCapable)
         #expect(!FileSystemKind.zfs.isDetectionOnly)
+        #expect(!FileSystemKind.bcachefs.isSupportedByMontserrat)
+        #expect(FileSystemKind.bcachefs.isReadOnlySupported)
+        #expect(FileSystemKind.bcachefs.isMountableByMontserrat)
+        #expect(FileSystemKind.bcachefs.isFSKitCapable)
+        #expect(!FileSystemKind.bcachefs.isDetectionOnly)
+        #expect(FileSystemKind.bcachefs.legacyFSFormatFlag == "bcachefs")
         #expect(!FileSystemKind.btrfs.isDetectionOnly)
         #expect(!FileSystemKind.xfs.isDetectionOnly)
         #expect(!FileSystemKind.udf.isDetectionOnly)
@@ -60,6 +66,8 @@ struct MontserratCoreTests {
         #expect(FileSystemKind.udf.defaultEngineName == "fuse-udf")
         #expect(FileSystemKind.f2fs.defaultEngineName == "fuse-f2fs")
         #expect(FileSystemKind.zfs.defaultEngineName == "fuse-zfs")
+        #expect(FileSystemKind.bcachefs.defaultEngineName == "fuse-bcachefs")
+        #expect(FileSystemKind.bcachefs.engineCandidates == ["fuse-bcachefs", "legacyfs-mount"])
         #expect(FileSystemKind.hfs.isReadOnlySupported)
         #expect(FileSystemKind.hfs.isFSKitCapable)
         #expect(FileSystemKind.hfs.defaultEngineName == "apple-explorer-mount")
@@ -500,16 +508,85 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.4.0")
+        #expect(ver == "0.5.0")
         #expect(String(cString: aex_version()) == "0.3.0")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
         let count = legacyfs_supported_formats(&tablePtr)
         #expect(count >= 37)
         #expect(tablePtr != nil)
-        #expect(EngineRegistry.legacyFSDriverAliases.count == 15)
+        #expect(EngineRegistry.legacyFSDriverAliases.count == 16)
         #expect(EngineRegistry.legacyFSDriverAliases.contains("fuse-f2fs"))
         #expect(EngineRegistry.legacyFSDriverAliases.contains("fuse-zfs"))
+        #expect(EngineRegistry.legacyFSDriverAliases.contains("fuse-bcachefs"))
+    }
+
+    @Test("Verify Bcachefs superblock probing and multi-vdev OpenZFS mount argument construction")
+    func testBcachefsProbeAndMultiVdevZFSMountArgs() {
+        struct SliceReader: SuperblockReadable {
+            let bytes: Data
+            func readBytes(offset: UInt64, length: Int) -> Data? {
+                let start = Int(offset)
+                guard start + length <= bytes.count else { return nil }
+                return bytes.subdata(in: start..<(start + length))
+            }
+        }
+
+        // 1. Bcachefs superblock at offset 4096 (16-byte magic at +24, block_size in 512B sectors at +120, label at +72)
+        var bch = Data(repeating: 0, count: 16384)
+        let bchMagic: [UInt8] = [
+            0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9,
+            0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7, 0xef
+        ]
+        bch.replaceSubrange((4096 + 24)..<(4096 + 40), with: bchMagic)
+        bch.replaceSubrange((4096 + 72)..<(4096 + 84), with: Data("BCH_ARCHIVE\0".utf8))
+        bch[4096 + 120] = 8 // 8 * 512 = 4096B block size
+        let bchProbe = SuperblockProbe.probe(reader: SliceReader(bytes: bch))
+        #expect(bchProbe?.fileSystem == .bcachefs)
+        #expect(bchProbe?.label == "BCH_ARCHIVE")
+        #expect(bchProbe?.fileSystem.isReadOnlySupported == true)
+        #expect(bchProbe?.fileSystem.defaultEngineName == "fuse-bcachefs")
+
+        // 2. Multi-vdev OpenZFS comma-separated and --extra-dev target resolution + argument building
+        let resolvedComma = MountManager.resolveTargetDevices(
+            target: "disk4s1,/dev/disk5s1,disk6s1",
+            extraDevices: ["/dev/disk5s1", "disk7s1"]
+        )
+        #expect(resolvedComma == ["/dev/disk4s1", "/dev/disk5s1", "/dev/disk6s1", "/dev/disk7s1"])
+
+        let zfsArgs = MountManager.buildEngineArguments(
+            fsKind: .zfs,
+            engineName: "fuse-zfs",
+            enginePath: "/usr/local/share/montserrat/engines/bin/legacyfs-mount",
+            optionsString: "ro,volname=tank,uid=501,gid=20",
+            targetDevices: resolvedComma,
+            mountPoint: "/Volumes/tank"
+        )
+        #expect(zfsArgs == [
+            "-f",
+            "-t", "zfs",
+            "--extra-dev", "/dev/disk5s1",
+            "--extra-dev", "/dev/disk6s1",
+            "--extra-dev", "/dev/disk7s1",
+            "-o", "ro,volname=tank,uid=501,gid=20",
+            "/dev/disk4s1",
+            "/Volumes/tank"
+        ])
+
+        let bcacheArgs = MountManager.buildEngineArguments(
+            fsKind: .bcachefs,
+            engineName: "fuse-bcachefs",
+            enginePath: "/usr/local/share/montserrat/engines/bin/fuse-bcachefs",
+            optionsString: "ro,volname=BCH_ARCHIVE,uid=501,gid=20",
+            targetDevices: ["/dev/disk8s1"],
+            mountPoint: "/Volumes/BCH_ARCHIVE"
+        )
+        #expect(bcacheArgs == [
+            "-f",
+            "-o", "ro,volname=BCH_ARCHIVE,uid=501,gid=20",
+            "/dev/disk8s1",
+            "/Volumes/BCH_ARCHIVE"
+        ])
     }
 
     @Test("Verify read-only legacyfs tier, upstream-first engine candidates, and container flags")

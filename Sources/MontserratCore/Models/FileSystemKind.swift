@@ -140,7 +140,7 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
     public var isReadOnlySupported: Bool {
         switch self {
         case .reiserfs, .minix, .cramfs, .romfs, .iso9660, .squashfs, .erofs,
-             .ufs, .jfs, .sysv, .udf, .hfs, .f2fs, .zfs:
+             .ufs, .jfs, .sysv, .udf, .hfs, .f2fs, .zfs, .bcachefs:
             return true
         default:
             return false
@@ -186,7 +186,7 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
     /// without attempting to mount directly as a raw filesystem.
     public var isDetectionOnly: Bool {
         switch self {
-        case .reiser4, .nilfs2, .gfs2, .ocfs2, .bcachefs,
+        case .reiser4, .nilfs2, .gfs2, .ocfs2,
              .befs, .hpfs, .affs, .refs, .wbfs, .fatx, .qnx4, .qnx6,
              .jffs2, .ubifs, .vmfs, .luks1, .luks2, .lvm2, .linuxRaid, .linuxSwap:
             return true
@@ -233,6 +233,8 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
             return ["fuse-f2fs", "legacyfs-mount"]
         case .zfs:
             return ["fuse-zfs", "legacyfs-mount"]
+        case .bcachefs:
+            return ["fuse-bcachefs", "legacyfs-mount"]
         case .hfs, .hfsplus:
             return ["apple-explorer-mount"]
         default:
@@ -267,6 +269,7 @@ public enum FileSystemKind: String, Codable, Sendable, CaseIterable {
         case .udf: return "udf"
         case .f2fs: return "f2fs"
         case .zfs: return "zfs"
+        case .bcachefs: return "bcachefs"
         default: return nil
         }
     }
