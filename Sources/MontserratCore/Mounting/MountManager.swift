@@ -129,20 +129,90 @@ public final class MountManager: @unchecked Sendable {
         #endif
     }
 
+    // MARK: - Multi-Device Target Resolution & Engine Arguments
+    /// Splits a comma-separated target list (when not a literal file path) and appends any explicit `--extra-dev` paths.
+    public static func resolveTargetDevices(target: String, extraDevices: [String] = []) -> [String] {
+        var rawParts: [String] = []
+        if target.contains(",") && !FileManager.default.fileExists(atPath: target) {
+            for part in target.split(separator: ",") {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    rawParts.append(trimmed)
+                }
+            }
+        }
+        if rawParts.isEmpty {
+            rawParts.append(target)
+        }
+        for extra in extraDevices {
+            let trimmed = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                rawParts.append(trimmed)
+            }
+        }
+
+        var normalized: [String] = []
+        var seen: Set<String> = []
+        for raw in rawParts {
+            let path = DiskProbe.normalizeTargetPath(raw)
+            if !seen.contains(path) {
+                seen.insert(path)
+                normalized.append(path)
+            }
+        }
+        return normalized
+    }
+
+    /// Builds the command-line arguments passed to the selected FUSE engine, including `--extra-dev` for multi-vdev pools.
+    public static func buildEngineArguments(
+        fsKind: FileSystemKind,
+        engineName: String,
+        enginePath: String,
+        optionsString: String,
+        targetDevices: [String],
+        mountPoint: String
+    ) -> [String] {
+        let primaryTarget = targetDevices.first ?? ""
+        let extraDevs = Array(targetDevices.dropFirst())
+        var engineArgs: [String] = []
+        let resolvedBinaryName = URL(fileURLWithPath: enginePath).lastPathComponent
+        if fsKind.isExt || fsKind.isCowFS || fsKind.isReadOnlySupported || fsKind.supportsOptInReadWrite {
+            engineArgs.append("-f")
+        }
+        if resolvedBinaryName == "legacyfs-mount", let fmtFlag = fsKind.legacyFSFormatFlag {
+            engineArgs.append(contentsOf: ["-t", fmtFlag])
+        }
+        let supportsExtraDevFlag = (resolvedBinaryName == "legacyfs-mount") ||
+            EngineRegistry.legacyFSDriverAliases.contains(engineName) ||
+            EngineRegistry.legacyFSDriverAliases.contains(resolvedBinaryName)
+        if supportsExtraDevFlag {
+            for extra in extraDevs {
+                engineArgs.append(contentsOf: ["--extra-dev", extra])
+            }
+        }
+        engineArgs.append(contentsOf: ["-o", optionsString, primaryTarget, mountPoint])
+        return engineArgs
+    }
+
     // MARK: - Mount
     public func mount(_ request: MountRequest) throws -> MountRecord {
         return try performMount(request, appendToLog: false)
     }
 
     private func performMount(_ request: MountRequest, appendToLog: Bool) throws -> MountRecord {
-        let targetPath = DiskProbe.normalizeTargetPath(request.target)
+        let targetDevices = Self.resolveTargetDevices(target: request.target, extraDevices: request.extraDevices)
+        let targetPath = targetDevices.first ?? DiskProbe.normalizeTargetPath(request.target)
+        let extraDevicePaths = Array(targetDevices.dropFirst())
+        let sourceDescriptor = targetDevices.joined(separator: ",")
         let isBlockDevice = targetPath.hasPrefix("/dev/")
 
-        // 1. Fail-closed safety validation for block devices
+        // 1. Fail-closed safety validation for all block devices (including multi-vdev members)
         var volInfo: VolumeInfo? = nil
-        if isBlockDevice {
-            let validated = try SafetyPolicy.validateBlockDevice(target: targetPath)
-            volInfo = validated.volume
+        for (idx, devPath) in targetDevices.enumerated() where devPath.hasPrefix("/dev/") {
+            let validated = try SafetyPolicy.validateBlockDevice(target: devPath)
+            if idx == 0 {
+                volInfo = validated.volume
+            }
         }
 
         // Check if already mounted by Montserrat
@@ -238,7 +308,9 @@ public final class MountManager: @unchecked Sendable {
         let logFileURL = stateDir.appendingPathComponent("\(resolvedMountURL.lastPathComponent).log")
 
         // 4. Native Apple FSKit Backend (macOS 15.4+ without requiring FUSE-T)
+        // Multi-device pools (e.g. multi-vdev OpenZFS) use FUSE-T so all member devices are passed to legacyfs-mount.
         let canAttemptFSKit = isBlockDevice &&
+                              extraDevicePaths.isEmpty &&
                               fsKind.isFSKitCapable &&
                               EngineRegistry.isNativeFSKitRuntimeAvailable() &&
                               request.backend != .fuseT
@@ -348,15 +420,14 @@ public final class MountManager: @unchecked Sendable {
         // 6. Execute Engine Process in foreground so process.processIdentifier tracks the live FUSE process
         let process = Process()
         process.executableURL = URL(fileURLWithPath: enginePath)
-        var engineArgs: [String] = []
-        let resolvedBinaryName = URL(fileURLWithPath: enginePath).lastPathComponent
-        if fsKind.isExt || fsKind.isCowFS || fsKind.isReadOnlySupported || fsKind.supportsOptInReadWrite {
-            engineArgs.append("-f")
-        }
-        if resolvedBinaryName == "legacyfs-mount", let fmtFlag = fsKind.legacyFSFormatFlag {
-            engineArgs.append(contentsOf: ["-t", fmtFlag])
-        }
-        engineArgs.append(contentsOf: ["-o", optionsString, targetPath, resolvedMountPath])
+        let engineArgs = Self.buildEngineArguments(
+            fsKind: fsKind,
+            engineName: engineName,
+            enginePath: enginePath,
+            optionsString: optionsString,
+            targetDevices: targetDevices,
+            mountPoint: resolvedMountPath
+        )
         process.arguments = engineArgs
         process.standardInput = FileHandle.nullDevice
 
@@ -443,7 +514,7 @@ public final class MountManager: @unchecked Sendable {
 
         // 9. Record Mount
         let record = MountRecord(
-            source: targetPath,
+            source: sourceDescriptor,
             bsdName: volInfo?.bsdName ?? (isBlockDevice ? cleanTargetBsd : nil),
             wholeDiskBSDName: volInfo?.wholeDiskBSDName ?? (isBlockDevice ? DiskProbe.extractWholeDiskBSDName(cleanTargetBsd) : nil),
             mountPoint: resolvedMountPath,

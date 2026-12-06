@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.3.0"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
@@ -110,6 +110,7 @@ struct MontserratCLI {
           --allow-other                    Allow other local macOS user accounts to access the mount
           --fakeroot                       Enable ext4 fakeroot ownership mapping
           --rw                             Opt in to journal-safe read-write on clean HFS+ volumes
+          --extra-dev <disk|file>          Additional member device for multi-vdev OpenZFS pools (repeatable)
           --timeout <seconds>              Mount timeout in seconds (default: 30)
 
         Format Options:
@@ -166,6 +167,23 @@ struct MontserratCLI {
             }
         }
         return nil
+    }
+
+    static func optionValues(for flag: String, in args: [String]) -> [String] {
+        let eqPrefix = "\(flag)="
+        var values: [String] = []
+        var idx = 0
+        while idx < args.count {
+            if args[idx] == flag, idx + 1 < args.count {
+                values.append(args[idx + 1])
+                idx += 2
+                continue
+            } else if args[idx].hasPrefix(eqPrefix) {
+                values.append(String(args[idx].dropFirst(eqPrefix.count)))
+            }
+            idx += 1
+        }
+        return values
     }
 
     // MARK: - Handlers
@@ -278,11 +296,14 @@ struct MontserratCLI {
     }
 
     static func handleMount(args: [String]) throws {
-        guard let rawTarget = extractPositionals(from: args, valueFlags: ["--at", "--timeout", "--backend"]).first else {
-            print("Usage: montserrat mount <disk|file> [--read-only] [--at <path>] [--auto-repair] [--allow-unclean] [--allow-other] [--fakeroot]")
+        guard let rawTarget = extractPositionals(from: args, valueFlags: ["--at", "--timeout", "--backend", "--extra-dev"]).first else {
+            print("Usage: montserrat mount <disk|file|dev1,dev2,...> [--extra-dev <disk|file>] [--read-only] [--at <path>] [--auto-repair] [--allow-unclean] [--allow-other] [--fakeroot]")
             exit(1)
         }
-        let target = DiskProbe.normalizeTargetPath(rawTarget)
+        let extraDevs = optionValues(for: "--extra-dev", in: args)
+        let resolvedDevices = MountManager.resolveTargetDevices(target: rawTarget, extraDevices: extraDevs)
+        let target = resolvedDevices.first ?? DiskProbe.normalizeTargetPath(rawTarget)
+        let extraDevices = Array(resolvedDevices.dropFirst())
 
         let readOnly = args.contains("--read-only") || args.contains("-r")
         let allowUnclean = args.contains("--allow-unclean")
@@ -310,6 +331,7 @@ struct MontserratCLI {
 
         let req = MountRequest(
             target: target,
+            extraDevices: extraDevices,
             readOnly: readOnly,
             mountPoint: customMountURL,
             backend: backend,
@@ -321,7 +343,8 @@ struct MontserratCLI {
             timeout: timeout
         )
 
-        print("Mounting \(target)...")
+        let displayTarget = resolvedDevices.joined(separator: ",")
+        print("Mounting \(displayTarget)...")
         let record = try MountManager.shared.mount(req)
         print("Successfully mounted at: \(record.mountPoint)")
         print("  Engine:      \(record.engine)")

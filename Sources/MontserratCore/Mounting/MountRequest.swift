@@ -8,6 +8,7 @@ public enum MountBackendPreference: String, Codable, Sendable {
 
 public struct MountRequest: Sendable {
     public let target: String
+    public var extraDevices: [String]
     public var mountPoint: URL?
     public var readOnly: Bool
     public var backend: MountBackendPreference
@@ -24,6 +25,7 @@ public struct MountRequest: Sendable {
 
     public init(
         target: String,
+        extraDevices: [String] = [],
         readOnly: Bool = false,
         mountPoint: URL? = nil,
         backend: MountBackendPreference = .auto,
@@ -39,6 +41,7 @@ public struct MountRequest: Sendable {
         suppressSpotlight: Bool = true
     ) {
         self.target = target
+        self.extraDevices = extraDevices
         self.readOnly = readOnly
         self.mountPoint = mountPoint
         self.backend = backend

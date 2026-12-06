@@ -31,6 +31,28 @@ jobs:
         run: |
           ./scripts/build.sh
 
+      - name: Verify macOS 13 Deployment Target
+        run: |
+          for bin in dist/bin/montserrat dist/bin/montserratd dist/bin/MontserratApp dist/engines/bin/legacyfs; do
+            echo "==> Checking deployment target for $bin"
+            minos_lines="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/,/sdk/ { if ($1 == "minos") print $2 }')"
+            if [ -z "$minos_lines" ]; then
+              echo "error: no LC_BUILD_VERSION minos found in $bin"
+              exit 1
+            fi
+            while IFS= read -r ver; do
+              if [ "$ver" != "13.0" ]; then
+                echo "error: expected minos 13.0 in $bin, found $ver"
+                exit 1
+              fi
+            done <<< "$minos_lines"
+          done
+          if otool -L dist/bin/MontserratApp dist/bin/montserrat dist/bin/montserratd | grep -q "FSKit.framework"; then
+            echo "error: host binaries must not hard-link FSKit.framework (breaks macOS 13/14)"
+            exit 1
+          fi
+          echo "Verified minos 13.0 and zero hard-linked FSKit.framework across host binaries and legacyfs."
+
       - name: Run Unit and Integration Tests
         run: |
           swift test
