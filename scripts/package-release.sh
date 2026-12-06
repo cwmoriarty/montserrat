@@ -304,16 +304,20 @@ if [ "$should_notarize" = "true" ]; then
         echo "Warning: Notarization of DMG reported issues."
     fi
 
-    echo "==> Submitting PKG to Apple Notary Service (profile: $KEYCHAIN_PROFILE)..."
-    if xcrun notarytool submit "$PKG_OUTPUT" --keychain-profile "$KEYCHAIN_PROFILE" --wait; then
-        echo "==> Stapling and validating notarization ticket on PKG..."
-        xcrun stapler staple "$PKG_OUTPUT"
-        xcrun stapler validate "$PKG_OUTPUT"
-    elif [ "$NOTARIZE" = "true" ]; then
-        echo "Error: Notarization of PKG failed." >&2
-        exit 1
+    if [ -n "$INSTALLER_IDENTITY" ]; then
+        echo "==> Submitting PKG to Apple Notary Service (profile: $KEYCHAIN_PROFILE)..."
+        if xcrun notarytool submit "$PKG_OUTPUT" --keychain-profile "$KEYCHAIN_PROFILE" --wait; then
+            echo "==> Stapling and validating notarization ticket on PKG..."
+            xcrun stapler staple "$PKG_OUTPUT"
+            xcrun stapler validate "$PKG_OUTPUT"
+        elif [ "$NOTARIZE" = "true" ]; then
+            echo "Error: Notarization of PKG failed." >&2
+            exit 1
+        else
+            echo "Warning: Notarization of PKG reported issues."
+        fi
     else
-        echo "Warning: Notarization of PKG reported issues."
+        echo "==> Skipping PKG notarization (no Developer ID Installer certificate configured)."
     fi
 else
     echo "==> Notarization profile not detected or requested. Skipping notary submission."
