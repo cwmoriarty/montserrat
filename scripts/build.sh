@@ -48,6 +48,12 @@ for req_arch in $ARCHS; do
     SWIFT_ARCH_ARGS+=(--arch "$req_arch")
 done
 
+# Homebrew builds already run inside a sandbox, and SwiftPM cannot nest its own
+# manifest sandbox inside it ("sandbox_apply: Operation not permitted").
+if [ -n "${HOMEBREW_PREFIX:-}" ] || [ -n "${HOMEBREW_CELLAR:-}" ] || [ "${MONTSERRAT_SWIFT_DISABLE_SANDBOX:-}" = "1" ]; then
+    SWIFT_ARCH_ARGS+=(--disable-sandbox)
+fi
+
 echo "==> Building Swift Package ($BUILD_CONFIG, archs: $ARCHS)..."
 (cd "$HERE" && swift build -c "$BUILD_CONFIG" "${SWIFT_ARCH_ARGS[@]}")
 SWIFT_BIN_DIR="$(cd "$HERE" && swift build -c "$BUILD_CONFIG" "${SWIFT_ARCH_ARGS[@]}" --show-bin-path 2>/dev/null || true)"
