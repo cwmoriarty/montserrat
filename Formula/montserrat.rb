@@ -1,8 +1,8 @@
 class Montserrat < Formula
   desc "Native read/write ext4, XFS, Btrfs, and NTFS tool for modern macOS"
   homepage "https://github.com/cwmoriarty/montserrat"
-  url "https://github.com/cwmoriarty/montserrat/archive/refs/tags/v1.4.1.tar.gz"
-  sha256 "fe1ba50b429a8546832592384d42794586587225d482b1cadcecb69f54faacf2"
+  url "https://github.com/cwmoriarty/montserrat/archive/refs/tags/v1.4.2.tar.gz"
+  sha256 "6a49ff018798efc141526decae15faae36ac5a1ae56adeb08e9dd0b372f154b8"
   license "MIT"
   head "https://github.com/cwmoriarty/montserrat.git", branch: "main"
 
@@ -10,6 +10,7 @@ class Montserrat < Formula
   depends_on macos: :ventura
 
   def install
+    ENV["MONTSERRAT_SWIFT_DISABLE_SANDBOX"] = "1"
     system "./scripts/build.sh"
     bin.install "dist/bin/montserrat"
     bin.install "dist/bin/montserratd" if File.exist?("dist/bin/montserratd")
