@@ -260,7 +260,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--gid") == 0 && i + 1 < argc) {
             g_map.gid = (gid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("montserrat-mapper 1.2.0\n");
+            printf("montserrat-mapper 1.5.0\n");
             return 0;
         } else if (a[0] != '-') {
             if (pos_count < 32U) pos_args[pos_count++] = a;

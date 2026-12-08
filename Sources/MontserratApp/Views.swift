@@ -12,6 +12,8 @@ struct DiskMenuView: View {
     @State private var luksTarget = ""
     @State private var luksPassphrase = ""
     @State private var luksReadOnly = false
+    @State private var showingRepairConfirmation = false
+    @State private var repairTarget = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -41,6 +43,7 @@ struct DiskMenuView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Refresh disk list")
+                .accessibilityLabel("Refresh disk list")
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -88,8 +91,44 @@ struct DiskMenuView: View {
 
             Divider()
 
-            // Disk and Volume Content
-            if model.disks.isEmpty {
+            // Dismissible multi-line error banner
+            if let errorMessage = model.lastError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                        .padding(.top, 1)
+                        .accessibilityLabel("Error")
+
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button(action: { model.clearError() }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                    .accessibilityLabel("Dismiss error")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
+                .overlay(
+                    Rectangle()
+                        .frame(height: 0.5)
+                        .foregroundColor(Color.red.opacity(0.25)),
+                    alignment: .bottom
+                )
+            }
+
+            // Disk, Volume, and Active Session Content
+            if model.disks.isEmpty && model.containerSessions.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "externaldrive")
                         .font(.system(size: 28, weight: .light))
@@ -111,20 +150,33 @@ struct DiskMenuView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
+                        if !model.containerSessions.isEmpty {
+                            ActiveSessionsSection(sessions: model.containerSessions, model: model)
+                        }
+
                         ForEach(model.disks) { disk in
-                            DiskCard(disk: disk, model: model, onFormat: { bsd in
-                                formatTarget = "/dev/\(bsd)"
-                                showingFormatSheet = true
-                            }, onUnlockLUKS: { bsd in
-                                luksTarget = "/dev/\(bsd)"
-                                luksPassphrase = ""
-                                showingLUKSSheet = true
-                            })
+                            DiskCard(
+                                disk: disk,
+                                model: model,
+                                onFormat: { bsd in
+                                    formatTarget = "/dev/\(bsd)"
+                                    showingFormatSheet = true
+                                },
+                                onUnlockLUKS: { bsd in
+                                    luksTarget = "/dev/\(bsd)"
+                                    luksPassphrase = ""
+                                    showingLUKSSheet = true
+                                },
+                                onRequestRepair: { bsd in
+                                    repairTarget = "/dev/\(bsd)"
+                                    showingRepairConfirmation = true
+                                }
+                            )
                         }
                     }
                     .padding(12)
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 320)
             }
 
             Divider()
@@ -132,8 +184,13 @@ struct DiskMenuView: View {
             // Status and Footer Bar
             HStack(spacing: 8) {
                 Circle()
-                    .fill(model.activeMounts.isEmpty ? Color.secondary.opacity(0.4) : Color.green)
+                    .fill(model.activeMounts.isEmpty && model.containerSessions.isEmpty ? Color.secondary.opacity(0.4) : Color.green)
                     .frame(width: 6, height: 6)
+                    .accessibilityLabel(
+                        model.activeMounts.isEmpty && model.containerSessions.isEmpty
+                            ? "No active mounts or sessions"
+                            : "\(model.activeMounts.count) active mount(s), \(model.containerSessions.count) active session(s)"
+                    )
 
                 Text(model.statusMessage)
                     .font(.system(size: 11))
@@ -164,6 +221,14 @@ struct DiskMenuView: View {
             .padding(.vertical, 10)
         }
         .frame(width: 380)
+        .alert("Check and Repair Volume?", isPresented: $showingRepairConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Check and Repair", role: .destructive) {
+                model.repair(target: repairTarget)
+            }
+        } message: {
+            Text("Repairing \(repairTarget) modifies on-disk filesystem structures to fix errors. Make sure you have a backup before continuing.")
+        }
         .sheet(isPresented: $showingFormatSheet) {
             FormatSheet(
                 target: formatTarget,
@@ -200,11 +265,98 @@ struct DiskMenuView: View {
     }
 }
 
+struct ActiveSessionsSection: View {
+    let sessions: [UnlockedContainerSession]
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.open.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+
+                Text("Active Sessions")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                Text("\(sessions.count)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            ForEach(sessions) { session in
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                        .accessibilityLabel("Active session")
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(session.volumeName)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+
+                            Text(session.containerKind.uppercased())
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color(NSColor.quaternaryLabelColor))
+                                .cornerRadius(3)
+                        }
+
+                        if let mnt = session.mountedVolumePoint {
+                            Text(mnt)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    let openPath = session.mountedVolumePoint ?? session.mapperMountPoint
+                    if !openPath.isEmpty {
+                        Button("Open") {
+                            model.openMountPoint(openPath)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .font(.system(size: 10, weight: .medium))
+                    }
+
+                    Button(session.containerKind.lowercased().contains("luks") ? "Lock" : "Close") {
+                        model.closeContainer(session)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .medium))
+                }
+                .padding(.leading, 4)
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(10)
+        .background(Color(NSColor.controlBackgroundColor))
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color(NSColor.separatorColor).opacity(0.5), lineWidth: 0.5)
+        )
+    }
+}
+
 struct DiskCard: View {
     let disk: DiskInfo
     @ObservedObject var model: AppModel
     let onFormat: (String) -> Void
     let onUnlockLUKS: (String) -> Void
+    let onRequestRepair: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -235,7 +387,8 @@ struct DiskCard: View {
                     vol: vol,
                     model: model,
                     onFormat: { onFormat(vol.bsdName) },
-                    onUnlockLUKS: { onUnlockLUKS(vol.bsdName) }
+                    onUnlockLUKS: { onUnlockLUKS(vol.bsdName) },
+                    onRequestRepair: { onRequestRepair(vol.bsdName) }
                 )
             }
         }
@@ -254,12 +407,14 @@ struct VolumeRow: View {
     @ObservedObject var model: AppModel
     let onFormat: () -> Void
     let onUnlockLUKS: () -> Void
+    let onRequestRepair: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             Circle()
                 .fill(vol.isMounted ? Color.green : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
+                .accessibilityLabel(vol.isMounted ? "Mounted" : "Not mounted")
 
             Text(vol.fileSystem.label ?? vol.bsdName)
                 .font(.system(size: 11, weight: .medium))
@@ -307,8 +462,8 @@ struct VolumeRow: View {
                     Button("Check (Read-Only)") {
                         model.checkReadOnly(target: "/dev/\(vol.bsdName)")
                     }
-                    Button("Check and Repair") {
-                        model.repair(target: "/dev/\(vol.bsdName)")
+                    Button("Check and Repair...") {
+                        onRequestRepair()
                     }
                     if model.testDiskNGPath != nil {
                         Divider()
@@ -331,6 +486,45 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
+            } else if vol.fileSystem.kind == .hfsplus {
+                Button("Mount Read-Only") {
+                    model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .font(.system(size: 10, weight: .semibold))
+
+                Menu {
+                    if model.canMountHFSPlusReadWrite(target: "/dev/\(vol.bsdName)") {
+                        Button("Mount Read-Write") {
+                            model.mount(target: "/dev/\(vol.bsdName)", readOnly: false)
+                        }
+                        Divider()
+                    }
+                    if model.testDiskNGPath != nil {
+                        Button("Recover Partition (TestDisk-NG)") {
+                            model.openInTestDiskNG(target: "/dev/\(vol.bsdName)", preferPhotoRec: false)
+                        }
+                    }
+                    if model.photoRecNGPath != nil {
+                        Button("Carve Files (PhotoRec-NG)") {
+                            model.openInTestDiskNG(target: "/dev/\(vol.bsdName)", preferPhotoRec: true)
+                        }
+                    }
+                    if model.testDiskNGPath != nil || model.photoRecNGPath != nil {
+                        Divider()
+                    }
+                    Button("Format...") {
+                        onFormat()
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 14)
+                .accessibilityLabel("More Actions")
             } else if vol.fileSystem.kind.isReadOnlySupported {
                 Button("Mount Read-Only") {
                     model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
@@ -362,6 +556,7 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
             } else if vol.fileSystem.kind == .luks1 || vol.fileSystem.kind == .luks2 {
                 Button("Unlock...") {
                     onUnlockLUKS()
@@ -386,6 +581,7 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
             } else if vol.fileSystem.kind == .lvm2 {
                 Button("Activate VG") {
                     model.activateLVM2(target: "/dev/\(vol.bsdName)")
@@ -410,6 +606,7 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
             } else if vol.fileSystem.kind == .linuxRaid {
                 Button("Assemble RAID") {
                     model.assembleRAID(target: "/dev/\(vol.bsdName)")
@@ -434,6 +631,7 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
             } else {
                 Text(vol.fileSystem.kind.isContainer ? "Container" : "Detected")
                     .font(.system(size: 10))
@@ -462,6 +660,7 @@ struct VolumeRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
+                .accessibilityLabel("More Actions")
             }
         }
         .padding(.leading, 8)
@@ -496,7 +695,7 @@ struct FormatSheet: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
 
-                Picker("", selection: $type) {
+                Picker("Filesystem Type", selection: $type) {
                     Text("ext4 (Linux Standard)").tag(FileSystemKind.ext4)
                     Text("XFS (Linux Server)").tag(FileSystemKind.xfs)
                     Text("Btrfs (Linux Copy-on-Write)").tag(FileSystemKind.btrfs)
@@ -504,6 +703,7 @@ struct FormatSheet: View {
                     Text("ext2 (Linux Legacy)").tag(FileSystemKind.ext2)
                     Text("NTFS (Windows Standard)").tag(FileSystemKind.ntfs)
                 }
+                .labelsHidden()
                 .pickerStyle(.radioGroup)
             }
 

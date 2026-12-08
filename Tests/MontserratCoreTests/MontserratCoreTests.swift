@@ -508,8 +508,8 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.5.0")
-        #expect(String(cString: aex_version()) == "0.3.0")
+        #expect(ver == "0.5.1")
+        #expect(String(cString: aex_version()) == "0.3.1")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
         let count = legacyfs_supported_formats(&tablePtr)
@@ -1358,24 +1358,36 @@ struct MontserratCoreTests {
         }
     }
 
-    @Test("Verify HFS+ opt-in read-write eligibility and fail-closed rejection on APFS")
+    @Test("Verify HFS+ opt-in read-write eligibility and fail-closed rejection on journaled HFS+ and APFS")
     func testHFSPlusOptInReadWriteEligibility() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("montserrat-hfsp-rw-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let jhfsPath = dir.appendingPathComponent("clean_jhfs.dmg").path
+        let hfsPath = dir.appendingPathComponent("clean_hfs.dmg").path
         let hdiRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
-            "create", "-size", "16m", "-layout", "NONE", "-fs", "JHFS+",
-            "-volname", "TestHFSPlusRW", "-type", "UDIF", "-ov", jhfsPath
+            "create", "-size", "16m", "-layout", "NONE", "-fs", "HFS+",
+            "-volname", "TestHFSPlusRW", "-type", "UDIF", "-ov", hfsPath
         ])
         if hdiRes.isSuccess {
-            let probe = SuperblockProbe.probe(path: jhfsPath)
+            let probe = SuperblockProbe.probe(path: hfsPath)
             #expect(probe?.fileSystem == .hfsplus)
-            let info = try BackupBundleManager.shared.inspectBackup(target: jhfsPath)
+            let info = try BackupBundleManager.shared.inspectBackup(target: hfsPath)
             #expect(info.primaryFileSystem == "HFS+")
             #expect(info.canMountReadWrite == true)
-            #expect(BackupBundleManager.shared.canMountReadWrite(target: jhfsPath) == true)
+            #expect(BackupBundleManager.shared.canMountReadWrite(target: hfsPath) == true)
+        }
+
+        let jhfsPath = dir.appendingPathComponent("journaled_jhfs.dmg").path
+        let jhfsRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
+            "create", "-size", "16m", "-layout", "NONE", "-fs", "JHFS+",
+            "-volname", "TestJHFSPlusRO", "-type", "UDIF", "-ov", jhfsPath
+        ])
+        if jhfsRes.isSuccess {
+            let info = try BackupBundleManager.shared.inspectBackup(target: jhfsPath)
+            #expect(info.primaryFileSystem == "HFS+")
+            #expect(info.canMountReadWrite == false)
+            #expect(BackupBundleManager.shared.canMountReadWrite(target: jhfsPath) == false)
         }
 
         let apfsPath = dir.appendingPathComponent("readonly_apfs.dmg").path

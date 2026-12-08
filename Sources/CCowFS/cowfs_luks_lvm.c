@@ -27,6 +27,9 @@ struct cowfs_luks_ctx {
     uint32_t           half_key_len;
     uint8_t            key1[32]; /* AES data-unit key */
     uint8_t            key2[32]; /* AES tweak key */
+    CCCryptorRef       tweak_enc; /* persistent AES-ECB encryptor for key2 */
+    CCCryptorRef       data_enc;  /* persistent AES-ECB encryptor for key1 */
+    CCCryptorRef       data_dec;  /* persistent AES-ECB decryptor for key1 */
     pthread_mutex_t    lock;
 };
 
@@ -130,18 +133,16 @@ static int af_split(const uint8_t *src, uint8_t *dst, size_t blocksize, uint32_t
     return 0;
 }
 
-/* IEEE P1619 AES-XTS-Plain64 sector encryption/decryption */
+/* IEEE P1619 AES-XTS-Plain64 sector encryption/decryption using pre-initialized cryptors */
 static int aes_xts_crypt_sector(
-    int encrypt,
-    const uint8_t *k1,
-    const uint8_t *k2,
-    size_t half_key_len,
+    CCCryptorRef tweak_enc,
+    CCCryptorRef data_cryptor,
     uint64_t sector_num,
     size_t sector_size,
     const uint8_t *in,
     uint8_t *out
 ) {
-    if ((half_key_len != 16U && half_key_len != 32U) || (sector_size % 16U) != 0 || sector_size == 0) {
+    if (!tweak_enc || !data_cryptor || (sector_size % 16U) != 0 || sector_size == 0) {
         return -EINVAL;
     }
 
@@ -150,24 +151,11 @@ static int aes_xts_crypt_sector(
     cfs_put_le64(tweak, sector_num);
 
     size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(
-        kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
-        k2, half_key_len, NULL,
-        tweak, 16U, tweak, 16U, &moved
-    );
-    if (st != kCCSuccess) return -EIO;
-
-    CCCryptorRef data_cryptor = NULL;
-    st = CCCryptorCreate(
-        encrypt ? kCCEncrypt : kCCDecrypt,
-        kCCAlgorithmAES,
-        kCCOptionECBMode,
-        k1,
-        half_key_len,
-        NULL,
-        &data_cryptor
-    );
-    if (st != kCCSuccess || !data_cryptor) return -EIO;
+    CCCryptorStatus st = CCCryptorUpdate(tweak_enc, tweak, 16U, tweak, 16U, &moved);
+    if (st != kCCSuccess || moved != 16U) {
+        cowfs_secure_zero(tweak, sizeof(tweak));
+        return -EIO;
+    }
 
     size_t blocks = sector_size / 16U;
     uint8_t blk[16];
@@ -176,8 +164,9 @@ static int aes_xts_crypt_sector(
         uint8_t *dst = out + j * 16U;
         for (size_t i = 0; i < 16U; i++) blk[i] = src[i] ^ tweak[i];
         st = CCCryptorUpdate(data_cryptor, blk, 16U, blk, 16U, &moved);
-        if (st != kCCSuccess) {
-            CCCryptorRelease(data_cryptor);
+        if (st != kCCSuccess || moved != 16U) {
+            cowfs_secure_zero(tweak, sizeof(tweak));
+            cowfs_secure_zero(blk, sizeof(blk));
             return -EIO;
         }
         for (size_t i = 0; i < 16U; i++) dst[i] = blk[i] ^ tweak[i];
@@ -189,7 +178,6 @@ static int aes_xts_crypt_sector(
         tweak[0] = (uint8_t)((tweak[0] << 1) ^ (carry ? 0x87U : 0x00U));
     }
 
-    CCCryptorRelease(data_cryptor);
     cowfs_secure_zero(tweak, sizeof(tweak));
     cowfs_secure_zero(blk, sizeof(blk));
     return 0;
@@ -205,23 +193,43 @@ static int aes_xts_crypt_span(
     uint8_t *out,
     size_t total_bytes
 ) {
-    if ((key_bytes != 32U && key_bytes != 64U) || (total_bytes % sector_size) != 0) return -EINVAL;
+    if ((key_bytes != 32U && key_bytes != 64U) || sector_size == 0 || (total_bytes % sector_size) != 0) return -EINVAL;
     size_t half = key_bytes / 2U;
+
+    CCCryptorRef tweak_enc = NULL;
+    CCCryptorRef data_cryptor = NULL;
+    CCCryptorStatus st = CCCryptorCreate(
+        kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+        full_key + half, half, NULL, &tweak_enc
+    );
+    if (st != kCCSuccess || !tweak_enc) return -EIO;
+
+    st = CCCryptorCreate(
+        encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode,
+        full_key, half, NULL, &data_cryptor
+    );
+    if (st != kCCSuccess || !data_cryptor) {
+        CCCryptorRelease(tweak_enc);
+        return -EIO;
+    }
+
+    int rc = 0;
     size_t sectors = total_bytes / sector_size;
     for (size_t s = 0; s < sectors; s++) {
-        int rc = aes_xts_crypt_sector(
-            encrypt,
-            full_key,
-            full_key + half,
-            half,
+        rc = aes_xts_crypt_sector(
+            tweak_enc,
+            data_cryptor,
             start_sector_iv + (uint64_t)s,
             sector_size,
             in + s * sector_size,
             out + s * sector_size
         );
-        if (rc != 0) return rc;
+        if (rc != 0) break;
     }
-    return 0;
+
+    CCCryptorRelease(data_cryptor);
+    CCCryptorRelease(tweak_enc);
+    return rc;
 }
 
 #define COWFS_PBKDF2_MAX_ITERATIONS 10000000U
@@ -913,8 +921,36 @@ int cowfs_luks_unlock(
     ctx->half_key_len = info.key_bytes / 2U;
     memcpy(ctx->key1, master_key, ctx->half_key_len);
     memcpy(ctx->key2, master_key + ctx->half_key_len, ctx->half_key_len);
-    pthread_mutex_init(&ctx->lock, NULL);
     cowfs_secure_zero(master_key, sizeof(master_key));
+
+    CCCryptorStatus st = CCCryptorCreate(
+        kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+        ctx->key2, ctx->half_key_len, NULL, &ctx->tweak_enc
+    );
+    if (st == kCCSuccess) {
+        st = CCCryptorCreate(
+            kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+            ctx->key1, ctx->half_key_len, NULL, &ctx->data_enc
+        );
+    }
+    if (st == kCCSuccess) {
+        st = CCCryptorCreate(
+            kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode,
+            ctx->key1, ctx->half_key_len, NULL, &ctx->data_dec
+        );
+    }
+    if (st != kCCSuccess || !ctx->tweak_enc || !ctx->data_enc || !ctx->data_dec) {
+        if (ctx->tweak_enc) CCCryptorRelease(ctx->tweak_enc);
+        if (ctx->data_enc) CCCryptorRelease(ctx->data_enc);
+        if (ctx->data_dec) CCCryptorRelease(ctx->data_dec);
+        cowfs_secure_zero(ctx->key1, sizeof(ctx->key1));
+        cowfs_secure_zero(ctx->key2, sizeof(ctx->key2));
+        close(fd);
+        free(ctx);
+        return -EIO;
+    }
+
+    pthread_mutex_init(&ctx->lock, NULL);
 
     *out_ctx = ctx;
     return 0;
@@ -929,6 +965,18 @@ void cowfs_luks_close(cowfs_luks_t *ctx) {
     if (ctx->fb.fd >= 0) {
         close(ctx->fb.fd);
         ctx->fb.fd = -1;
+    }
+    if (ctx->tweak_enc) {
+        CCCryptorRelease(ctx->tweak_enc);
+        ctx->tweak_enc = NULL;
+    }
+    if (ctx->data_enc) {
+        CCCryptorRelease(ctx->data_enc);
+        ctx->data_enc = NULL;
+    }
+    if (ctx->data_dec) {
+        CCCryptorRelease(ctx->data_dec);
+        ctx->data_dec = NULL;
     }
     cowfs_secure_zero(ctx->key1, sizeof(ctx->key1));
     cowfs_secure_zero(ctx->key2, sizeof(ctx->key2));
@@ -966,7 +1014,7 @@ int cowfs_luks_pread(cowfs_luks_t *ctx, uint64_t offset, size_t length, void *bu
         uint64_t iv_mul = (ctx->info.version == 1) ? (ssz / 512U) : 1ULL;
         for (size_t s = 0; s < sec_count; s++) {
             uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-            rc = aes_xts_crypt_sector(0, ctx->key1, ctx->key2, ctx->half_key_len, sec_iv, ssz, cipher + s * ssz, plain + s * ssz);
+            rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_dec, sec_iv, ssz, cipher + s * ssz, plain + s * ssz);
             if (rc != 0) break;
         }
     }
@@ -1011,7 +1059,7 @@ int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const v
         if (rc == 0) {
             for (size_t s = 0; s < sec_count; s++) {
                 uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-                rc = aes_xts_crypt_sector(0, ctx->key1, ctx->key2, ctx->half_key_len, sec_iv, ssz, cipher + s * ssz, plain + s * ssz);
+                rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_dec, sec_iv, ssz, cipher + s * ssz, plain + s * ssz);
                 if (rc != 0) break;
             }
         }
@@ -1020,7 +1068,7 @@ int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const v
         memcpy(plain + (size_t)(offset - first_sec * ssz), buffer, length);
         for (size_t s = 0; s < sec_count; s++) {
             uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-            rc = aes_xts_crypt_sector(1, ctx->key1, ctx->key2, ctx->half_key_len, sec_iv, ssz, plain + s * ssz, cipher + s * ssz);
+            rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_enc, sec_iv, ssz, plain + s * ssz, cipher + s * ssz);
             if (rc != 0) break;
         }
         if (rc == 0) {

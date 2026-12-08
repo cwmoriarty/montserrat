@@ -91,6 +91,7 @@ echo "$PROBE_NTFS" | grep -q "NTFS"
 "$MONTSERRAT_BIN" check "$DEV_NODE" >/dev/null
 
 echo "==> Step 8: Testing primary ext4 superblock corruption recovery..."
+/usr/sbin/diskutil unmountDisk force "$DEV_NODE" >/dev/null 2>&1 || true
 "$MONTSERRAT_BIN" format "$DEV_NODE" --type ext4 --label "BACKUP_REC" --block-size 1024 --force --yes >/dev/null
 dd if=/dev/zero of="$RDEV" bs=1024 count=1 seek=1 conv=notrunc >/dev/null 2>&1
 PROBE_CORRUPT="$("$MONTSERRAT_BIN" probe "$DEV_NODE")"
@@ -110,5 +111,6 @@ fi
 echo "    Safety policy correctly rejected operations on /dev/disk0 and /dev/disk3."
 
 echo "==> Step 10: Reconciling active mounts and teardown..."
+/usr/sbin/diskutil unmountDisk force "$DEV_NODE" >/dev/null 2>&1 || true
 hdiutil detach "$DEV_NODE" -force >/dev/null
 DEV_NODE=""
