@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.0"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")

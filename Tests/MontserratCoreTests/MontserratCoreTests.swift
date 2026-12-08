@@ -508,8 +508,8 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.5.1")
-        #expect(String(cString: aex_version()) == "0.3.1")
+        #expect(ver == "0.6.0")
+        #expect(String(cString: aex_version()) == "0.4.0")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
         let count = legacyfs_supported_formats(&tablePtr)
@@ -1531,5 +1531,14 @@ struct MontserratCoreTests {
             cowfs_argon2_derive(COWFS_ARGON2_ID, cPass, 4, salt, salt.count, 65, 64, 1, &outKey, outKey.count)
         }
         #expect(rcTime == -EINVAL)
+    }
+
+    @Test("Verify SyncManager IOKit power registration lifecycle starts and stops cleanly")
+    func testSyncManagerIOKitLifecycle() {
+        let syncManager = SyncManager()
+        syncManager.start(intervalSeconds: 60.0)
+        syncManager.stop()
+        // Calling stop() a second time must remain idempotent
+        syncManager.stop()
     }
 }

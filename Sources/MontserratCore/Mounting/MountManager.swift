@@ -556,7 +556,11 @@ public final class MountManager: @unchecked Sendable {
 
         let devNode = targetPath.hasPrefix("/dev/") ? targetPath : "/dev/\(cleanTargetBsd)"
         let modeOpt = effectiveReadOnly ? "rdonly" : "rw"
-        let fstype = "ext4" // Matches MontserratFSKit FSShortName in Info.plist
+        // Apple FSKit requires a single EXAppExtensionAttributes.FSShortName per .appex bundle
+        // (MontserratFSKit registers FSShortName = "ext4" in Info.plist). `mount -F -t` must pass
+        // that module short name so fskitd dispatches to MontserratFSKit, whose probeResource()
+        // then detects the actual personality (ext2/ext3/ext4/XFS/Btrfs/F2FS/OpenZFS/Bcachefs/HFS+/LegacyFS).
+        let fstype = "ext4"
         let mountRes = try? CommandRunner.run("/sbin/mount", arguments: ["-F", "-t", fstype, "-o", modeOpt, devNode, resolvedMountPath])
 
         if mountRes?.isSuccess == true && MountTable.isMountPoint(resolvedMountPath) {

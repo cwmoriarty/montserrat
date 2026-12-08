@@ -27,7 +27,7 @@ public final class AppModel: ObservableObject {
     private var refreshGeneration: UInt64 = 0
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.0"
     }
 
     public init() {
@@ -190,6 +190,74 @@ public final class AppModel: ObservableObject {
                     self.statusMessage = "Mount failed"
                     NotificationManager.shared.post(
                         event: .mountFailed(volume: target, error: error.localizedDescription)
+                    )
+                }
+            }
+        }
+    }
+
+    public func mountZFSPool(targets: [String]) {
+        let cleanedTargets = targets
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let primaryTarget = cleanedTargets.first, cleanedTargets.count >= 2 else {
+            lastError = "Select at least two partitions to mount a multi-disk OpenZFS pool."
+            return
+        }
+
+        let extraDevices = Array(cleanedTargets.dropFirst())
+        let targetDescriptor = cleanedTargets.joined(separator: ",")
+        lastError = nil
+        log("Mounting multi-vdev OpenZFS pool (\(cleanedTargets.count) devices: \(targetDescriptor))...")
+        statusMessage = "Mounting ZFS pool..."
+
+        Task.detached {
+            do {
+                let needsElevation = cleanedTargets.contains {
+                    Self.requiresElevation(for: $0, writeAccess: false)
+                }
+                if needsElevation {
+                    var args = ["mount", primaryTarget, "--read-only"]
+                    for extra in extraDevices {
+                        args.append(contentsOf: ["--extra-dev", extra])
+                    }
+                    _ = try Self.runPrivilegedCLI(arguments: args)
+                    await MainActor.run {
+                        self.log("Mounted OpenZFS pool (\(targetDescriptor)) via administrator authorization")
+                        self.statusMessage = "Mounted ZFS pool"
+                        NotificationManager.shared.post(
+                            event: .volumeMounted(volume: targetDescriptor, fsKind: "OpenZFS", mountPoint: "/Volumes")
+                        )
+                        self.refresh()
+                    }
+                    return
+                }
+
+                let req = MountRequest(
+                    target: primaryTarget,
+                    extraDevices: extraDevices,
+                    readOnly: true
+                )
+                let rec = try MountManager.shared.mount(req)
+                await MainActor.run {
+                    self.log("Mounted OpenZFS pool \(rec.source) at \(rec.mountPoint)")
+                    self.statusMessage = "Mounted at \(rec.mountPoint)"
+                    NotificationManager.shared.post(
+                        event: .volumeMounted(
+                            volume: rec.source,
+                            fsKind: rec.fileSystem.displayName,
+                            mountPoint: rec.mountPoint
+                        )
+                    )
+                    self.refresh()
+                }
+            } catch {
+                await MainActor.run {
+                    self.log("ZFS pool mount failed: \(error.localizedDescription)")
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "ZFS pool mount failed"
+                    NotificationManager.shared.post(
+                        event: .mountFailed(volume: targetDescriptor, error: error.localizedDescription)
                     )
                 }
             }
