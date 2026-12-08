@@ -1,8 +1,8 @@
 class Montserrat < Formula
   desc "Native read/write ext4, XFS, Btrfs, and NTFS tool for modern macOS"
   homepage "https://github.com/cwmoriarty/montserrat"
-  url "https://github.com/cwmoriarty/montserrat/archive/refs/tags/v1.4.2.tar.gz"
-  sha256 "6a49ff018798efc141526decae15faae36ac5a1ae56adeb08e9dd0b372f154b8"
+  url "https://github.com/cwmoriarty/montserrat/archive/refs/tags/v1.5.0.tar.gz"
+  sha256 "a609a178f02bbe662b3931f71cb8dd8a4e8453f586c1866b594387a19c2505e1"
   license "MIT"
   head "https://github.com/cwmoriarty/montserrat.git", branch: "main"
 
