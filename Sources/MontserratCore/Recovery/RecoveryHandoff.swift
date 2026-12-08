@@ -32,6 +32,12 @@ public enum RecoveryHandoff {
         preferPhotoRec: Bool = false,
         baseDir: URL? = nil
     ) throws -> PreparedRecoveryHandoff {
+        let normalizedTarget = DiskProbe.normalizeTargetPath(target)
+        let isBlockDevice = DiskProbe.isDevicePath(normalizedTarget)
+        if isBlockDevice {
+            _ = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
+        }
+
         let rootDir = baseDir ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".montserrat/recovery", isDirectory: true)
         let snapshotsDir = rootDir.appendingPathComponent("snapshots", isDirectory: true)
@@ -40,15 +46,14 @@ public enum RecoveryHandoff {
         try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
 
-        let probe = SuperblockProbe.probe(path: target)
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
-        let cleanBsd = DiskProbe.cleanBSDName(target)
+        let probe = SuperblockProbe.probe(path: normalizedTarget)
+        let cleanBsd = DiskProbe.cleanBSDName(normalizedTarget)
         let wholeDiskTarget: String
         if isBlockDevice {
             let whole = DiskProbe.extractWholeDiskBSDName(cleanBsd)
             wholeDiskTarget = "/dev/\(whole)"
         } else {
-            wholeDiskTarget = target
+            wholeDiskTarget = normalizedTarget
         }
 
         var notes: [String] = []
@@ -72,7 +77,7 @@ public enum RecoveryHandoff {
             schemaVersion: 1,
             generatedAt: nowStr,
             sourceTool: "Montserrat 1.1.0",
-            target: target,
+            target: normalizedTarget,
             wholeDiskTarget: wholeDiskTarget,
             detectedFileSystem: probe?.fileSystem.rawValue,
             fileSystemState: probe?.state.rawValue ?? FileSystemState.unknown.rawValue,
@@ -84,7 +89,7 @@ public enum RecoveryHandoff {
             notes: notes
         )
 
-        let safeBase = URL(fileURLWithPath: target).lastPathComponent
+        let safeBase = URL(fileURLWithPath: normalizedTarget).lastPathComponent
             .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
         let stamp = Int(Date().timeIntervalSince1970)
         let reportURL = rootDir.appendingPathComponent("handoff-\(safeBase)-\(stamp).json")
@@ -94,9 +99,9 @@ public enum RecoveryHandoff {
         let jsonData = try encoder.encode(report)
         try jsonData.write(to: reportURL, options: .atomic)
 
-        let resolvedBinary = EngineRegistry.findBinary(toolName, requireRootOwned: false)
+        let resolvedBinary = EngineRegistry.findBinary(toolName)
         let invokeBinary = resolvedBinary ?? toolName
-        let handoffTarget = preferPhotoRec ? target : wholeDiskTarget
+        let handoffTarget = preferPhotoRec ? normalizedTarget : wholeDiskTarget
 
         let args: [String]
         if preferPhotoRec {

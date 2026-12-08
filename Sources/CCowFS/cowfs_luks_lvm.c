@@ -94,8 +94,8 @@ static void af_diffuse(uint8_t *buf, size_t size, luks_hash_id_t h) {
         compute_hash_iv(h, (uint32_t)blocks, tmp + blocks * dlen, pad, digest);
         memcpy(buf + blocks * dlen, digest, pad);
     }
-    memset(digest, 0, sizeof(digest));
-    memset(tmp, 0, size);
+    cowfs_secure_zero(digest, sizeof(digest));
+    cowfs_secure_zero(tmp, size);
     free(tmp);
 }
 
@@ -110,7 +110,7 @@ static int af_merge(const uint8_t *src, uint8_t *dst, size_t blocksize, uint32_t
     }
     const uint8_t *last = src + (size_t)(stripes - 1U) * blocksize;
     for (size_t b = 0; b < blocksize; b++) dst[b] = bufblock[b] ^ last[b];
-    memset(bufblock, 0, sizeof(bufblock));
+    cowfs_secure_zero(bufblock, sizeof(bufblock));
     return 0;
 }
 
@@ -126,7 +126,7 @@ static int af_split(const uint8_t *src, uint8_t *dst, size_t blocksize, uint32_t
     }
     uint8_t *last = dst + (size_t)(stripes - 1U) * blocksize;
     for (size_t b = 0; b < blocksize; b++) last[b] = bufblock[b] ^ src[b];
-    memset(bufblock, 0, sizeof(bufblock));
+    cowfs_secure_zero(bufblock, sizeof(bufblock));
     return 0;
 }
 
@@ -190,8 +190,8 @@ static int aes_xts_crypt_sector(
     }
 
     CCCryptorRelease(data_cryptor);
-    memset(tweak, 0, sizeof(tweak));
-    memset(blk, 0, sizeof(blk));
+    cowfs_secure_zero(tweak, sizeof(tweak));
+    cowfs_secure_zero(blk, sizeof(blk));
     return 0;
 }
 
@@ -224,6 +224,10 @@ static int aes_xts_crypt_span(
     return 0;
 }
 
+#define COWFS_PBKDF2_MAX_ITERATIONS 10000000U
+#define COWFS_ARGON2_MAX_TIME_COST_U64 64ULL
+#define COWFS_ARGON2_MAX_MEMORY_KIB_U64 (1024ULL * 1024ULL)
+
 static int pbkdf2_derive(
     const char *pass,
     size_t pass_len,
@@ -234,7 +238,7 @@ static int pbkdf2_derive(
     uint8_t *out_key,
     size_t out_len
 ) {
-    if (iterations == 0 || out_len == 0) return -EINVAL;
+    if (iterations == 0 || iterations > COWFS_PBKDF2_MAX_ITERATIONS || out_len == 0) return -EINVAL;
     /* CommonCrypto rejects empty password pointer if pass_len == 0 unless non-NULL */
     const char *safe_pass = pass ? pass : "";
     int rc = CCKeyDerivationPBKDF(
@@ -619,9 +623,9 @@ int cowfs_luks_format(
     if (rc == 0) rc = raw_pwrite_exact(fd, (uint64_t)slot0_offset_sec * 512ULL, af_alloc, af_cipher);
     (void)fsync(fd);
 
-    memset(master_key, 0, sizeof(master_key));
-    memset(slot_key, 0, sizeof(slot_key));
-    memset(af_plain, 0, af_alloc);
+    cowfs_secure_zero(master_key, sizeof(master_key));
+    cowfs_secure_zero(slot_key, sizeof(slot_key));
+    cowfs_secure_zero(af_plain, af_alloc);
     free(af_plain);
     free(af_cipher);
     close(fd);
@@ -644,6 +648,7 @@ static int unlock_luks1(int fd, const cowfs_luks_info_t *info, const char *passp
     const uint8_t *mk_digest = hdr + 112;
     const uint8_t *mk_salt = hdr + 132;
     uint32_t mk_iters = cfs_be32(hdr + 164);
+    if (mk_iters == 0 || mk_iters > COWFS_PBKDF2_MAX_ITERATIONS) return -EINVAL;
 
     for (int i = 0; i < 8; i++) {
         const uint8_t *ks = hdr + 208 + i * 48;
@@ -654,7 +659,7 @@ static int unlock_luks1(int fd, const cowfs_luks_info_t *info, const char *passp
         const uint8_t *salt = ks + 8;
         uint32_t km_sec = cfs_be32(ks + 40);
         uint32_t stripes = cfs_be32(ks + 44);
-        if (iters == 0 || stripes == 0 || stripes > 65536U) continue;
+        if (iters == 0 || iters > COWFS_PBKDF2_MAX_ITERATIONS || stripes == 0 || stripes > 65536U) continue;
 
         size_t af_bytes = (size_t)info->key_bytes * (size_t)stripes;
         size_t af_alloc = ((af_bytes + 511U) / 512U) * 512U;
@@ -681,17 +686,17 @@ static int unlock_luks1(int fd, const cowfs_luks_info_t *info, const char *passp
             pbkdf2_derive((const char *)candidate_mk, info->key_bytes, mk_salt, 32U, hash_id, mk_iters, check_digest, 20U) == 0 &&
             memcmp(check_digest, mk_digest, 20U) == 0) {
             memcpy(out_master_key, candidate_mk, info->key_bytes);
-            memset(slot_key, 0, sizeof(slot_key));
-            memset(candidate_mk, 0, sizeof(candidate_mk));
-            memset(af_plain, 0, af_alloc);
+            cowfs_secure_zero(slot_key, sizeof(slot_key));
+            cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
+            cowfs_secure_zero(af_plain, af_alloc);
             free(af_cipher);
             free(af_plain);
             return 0;
         }
 
-        memset(slot_key, 0, sizeof(slot_key));
-        memset(candidate_mk, 0, sizeof(candidate_mk));
-        memset(af_plain, 0, af_alloc);
+        cowfs_secure_zero(slot_key, sizeof(slot_key));
+        cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
+        cowfs_secure_zero(af_plain, af_alloc);
         free(af_cipher);
         free(af_plain);
     }
@@ -728,6 +733,9 @@ static int unlock_luks2(int fd, const cowfs_luks_info_t *info, const char *json_
         json_get_str(dig0, dig0_end, "salt", dig_salt_b64, sizeof(dig_salt_b64)) != 0 ||
         json_get_str(dig0, dig0_end, "digest", dig_val_b64, sizeof(dig_val_b64)) != 0) {
         return -ENOTSUP;
+    }
+    if (dig_iters == 0 || dig_iters > (uint64_t)COWFS_PBKDF2_MAX_ITERATIONS) {
+        return -EINVAL;
     }
     uint8_t dig_salt[64], dig_expected[64];
     size_t dig_salt_len = 0, dig_expected_len = 0;
@@ -776,13 +784,17 @@ static int unlock_luks2(int fd, const cowfs_luks_info_t *info, const char *json_
         }
         if (is_pbkdf2) {
             if (json_get_str(kdf, kdf_end, "hash", kdf_hash, sizeof(kdf_hash)) != 0 ||
-                json_get_u64(kdf, kdf_end, "iterations", &kdf_iters) != 0) {
+                json_get_u64(kdf, kdf_end, "iterations", &kdf_iters) != 0 ||
+                kdf_iters == 0 || kdf_iters > (uint64_t)COWFS_PBKDF2_MAX_ITERATIONS) {
                 continue;
             }
         } else {
             if (json_get_u64(kdf, kdf_end, "time", &argon_time) != 0 ||
                 json_get_u64(kdf, kdf_end, "memory", &argon_mem) != 0 ||
-                json_get_u64(kdf, kdf_end, "cpus", &argon_cpus) != 0) {
+                json_get_u64(kdf, kdf_end, "cpus", &argon_cpus) != 0 ||
+                argon_time == 0 || argon_time > COWFS_ARGON2_MAX_TIME_COST_U64 ||
+                argon_mem == 0 || argon_mem > COWFS_ARGON2_MAX_MEMORY_KIB_U64 ||
+                argon_cpus == 0 || argon_cpus > 64ULL) {
                 continue;
             }
         }
@@ -827,17 +839,17 @@ static int unlock_luks2(int fd, const cowfs_luks_info_t *info, const char *json_
                 pbkdf2_derive((const char *)candidate_mk, info->key_bytes, dig_salt, dig_salt_len, parse_hash_spec(dig_hash), (uint32_t)dig_iters, check_dig, dig_expected_len) == 0 &&
                 memcmp(check_dig, dig_expected, dig_expected_len) == 0) {
                 memcpy(out_master_key, candidate_mk, info->key_bytes);
-                memset(slot_key, 0, sizeof(slot_key));
-                memset(candidate_mk, 0, sizeof(candidate_mk));
-                memset(af_plain, 0, af_alloc);
+                cowfs_secure_zero(slot_key, sizeof(slot_key));
+                cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
+                cowfs_secure_zero(af_plain, af_alloc);
                 free(af_cipher);
                 free(af_plain);
                 return 0;
             }
-            memset(slot_key, 0, sizeof(slot_key));
-            memset(candidate_mk, 0, sizeof(candidate_mk));
+            cowfs_secure_zero(slot_key, sizeof(slot_key));
+            cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
         }
-        memset(af_plain, 0, af_alloc);
+        cowfs_secure_zero(af_plain, af_alloc);
         free(af_cipher);
         free(af_plain);
     }
@@ -881,14 +893,14 @@ int cowfs_luks_unlock(
     free(json_str);
 
     if (rc != 0) {
-        memset(master_key, 0, sizeof(master_key));
+        cowfs_secure_zero(master_key, sizeof(master_key));
         close(fd);
         return rc;
     }
 
     cowfs_luks_t *ctx = (cowfs_luks_t *)calloc(1, sizeof(cowfs_luks_t));
     if (!ctx) {
-        memset(master_key, 0, sizeof(master_key));
+        cowfs_secure_zero(master_key, sizeof(master_key));
         close(fd);
         return -ENOMEM;
     }
@@ -902,7 +914,7 @@ int cowfs_luks_unlock(
     memcpy(ctx->key1, master_key, ctx->half_key_len);
     memcpy(ctx->key2, master_key + ctx->half_key_len, ctx->half_key_len);
     pthread_mutex_init(&ctx->lock, NULL);
-    memset(master_key, 0, sizeof(master_key));
+    cowfs_secure_zero(master_key, sizeof(master_key));
 
     *out_ctx = ctx;
     return 0;
@@ -918,8 +930,8 @@ void cowfs_luks_close(cowfs_luks_t *ctx) {
         close(ctx->fb.fd);
         ctx->fb.fd = -1;
     }
-    memset(ctx->key1, 0, sizeof(ctx->key1));
-    memset(ctx->key2, 0, sizeof(ctx->key2));
+    cowfs_secure_zero(ctx->key1, sizeof(ctx->key1));
+    cowfs_secure_zero(ctx->key2, sizeof(ctx->key2));
     pthread_mutex_unlock(&ctx->lock);
     pthread_mutex_destroy(&ctx->lock);
     free(ctx);
@@ -963,7 +975,7 @@ int cowfs_luks_pread(cowfs_luks_t *ctx, uint64_t offset, size_t length, void *bu
     if (rc == 0) {
         memcpy(buffer, plain + (size_t)(offset - first_sec * ssz), length);
     }
-    memset(plain, 0, span_bytes);
+    cowfs_secure_zero(plain, span_bytes);
     free(cipher);
     free(plain);
     return rc;
@@ -1017,7 +1029,7 @@ int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const v
     }
     pthread_mutex_unlock(&ctx->lock);
 
-    memset(plain, 0, span_bytes);
+    cowfs_secure_zero(plain, span_bytes);
     free(cipher);
     free(plain);
     return rc;

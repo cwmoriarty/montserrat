@@ -38,7 +38,7 @@ public enum DiskRepairTool {
             throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before checking or repairing.")
         }
 
-        let isBlockDevice = normalizedTarget.hasPrefix("/dev/")
+        let isBlockDevice = DiskProbe.isDevicePath(normalizedTarget)
         if isBlockDevice {
             let validated = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
             if let vol = validated.volume, vol.isMounted {

@@ -129,8 +129,8 @@ public enum EngineRegistry {
     public static func findBinary(_ name: String, in customPaths: [String] = [], requireRootOwned: Bool? = nil) -> String? {
         let isRunningAsRoot = (geteuid() == 0)
         let isDaemonProcess = (ProcessInfo.processInfo.processName == "montserratd")
-        let mustBeRootOwned = requireRootOwned ?? (isRunningAsRoot && isDaemonProcess)
-        let mustBeElevatedSafe = mustBeRootOwned || (isRunningAsRoot && requireRootOwned != false)
+        let mustBeRootOwned = (isRunningAsRoot && isDaemonProcess) || (requireRootOwned ?? false)
+        let mustBeElevatedSafe = mustBeRootOwned || isRunningAsRoot
 
         var searchDirs: [String] = []
         if !mustBeRootOwned && !isRunningAsRoot {
@@ -218,7 +218,6 @@ public enum EngineRegistry {
         "/Library/Application Support/Montserrat/",
         "/Library/PrivilegedHelperTools/",
         "/Applications/Montserrat.app/",
-        "/opt/homebrew/",
         "/usr/local/",
         "/usr/bin/",
         "/bin/",
@@ -227,27 +226,9 @@ public enum EngineRegistry {
     ]
 
     private static func trustedElevatedOwners(for resolvedPath: String) -> Set<uid_t> {
-        var owners: Set<uid_t> = [0]
-        if let execPath = Bundle.main.executableURL?.resolvingSymlinksInPath().path {
-            var execSt = stat()
-            if stat(execPath, &execSt) == 0 {
-                owners.insert(execSt.st_uid)
-            }
-        }
-        if resolvedPath.hasPrefix("/opt/homebrew/") {
-            var brewSt = stat()
-            if stat("/opt/homebrew", &brewSt) == 0 && (brewSt.st_mode & S_IWOTH) == 0 &&
-               ((brewSt.st_mode & S_IWGRP) == 0 || brewSt.st_gid == 0 || brewSt.st_gid == 80) {
-                owners.insert(brewSt.st_uid)
-            }
-        } else if resolvedPath.hasPrefix("/usr/local/") {
-            var brewSt = stat()
-            if stat("/usr/local/Homebrew", &brewSt) == 0 && (brewSt.st_mode & S_IWOTH) == 0 &&
-               ((brewSt.st_mode & S_IWGRP) == 0 || brewSt.st_gid == 0 || brewSt.st_gid == 80) {
-                owners.insert(brewSt.st_uid)
-            }
-        }
-        return owners
+        // Only root (uid 0) is trusted when staging or executing binaries with elevated privileges.
+        // Non-root user-writable prefixes (such as user-owned /opt/homebrew/) are never trusted as root.
+        return [0]
     }
 
     private static func hasSafeElevatedPermissions(_ st: stat) -> Bool {
@@ -336,14 +317,16 @@ public enum EngineRegistry {
         var candidates: [String] = [
             "/Applications/Montserrat.app/Contents/PlugIns/MontserratFSKit.appex",
             "\(privilegedSupportDir)/FSKit/MontserratFSKit.appex",
+            "/opt/homebrew/opt/montserrat/FSKit/MontserratFSKit.appex",
             "/opt/homebrew/opt/montserrat/share/montserrat/FSKit/MontserratFSKit.appex",
             "/opt/homebrew/share/montserrat/FSKit/MontserratFSKit.appex",
+            "/usr/local/opt/montserrat/FSKit/MontserratFSKit.appex",
             "/usr/local/share/montserrat/FSKit/MontserratFSKit.appex"
         ]
         if let bundlePlugIns = Bundle.main.builtInPlugInsPath {
             candidates.insert("\(bundlePlugIns)/MontserratFSKit.appex", at: 0)
         }
-        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path {
+        if let execDir = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().path {
             candidates.append("\(execDir)/../PlugIns/MontserratFSKit.appex")
             candidates.append("\(execDir)/../FSKit/MontserratFSKit.appex")
             candidates.append("\(execDir)/../share/montserrat/FSKit/MontserratFSKit.appex")

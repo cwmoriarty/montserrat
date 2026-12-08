@@ -1409,4 +1409,115 @@ struct MontserratCoreTests {
         let badRes = try CommandRunner.run("/bin/bash", arguments: [scriptPath, "--check", "--app-p12", "/nonexistent/cert.p12"])
         #expect(!badRes.isSuccess)
     }
+
+    @Test("Verify SafetyPolicy blocks symlink and non-canonical path bypasses to internal disks")
+    func testSafetyPolicySymlinkAndNonCanonicalBypassPrevention() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("montserrat-symlink-sec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let symlinkToDisk0 = dir.appendingPathComponent("innocent.img")
+        try FileManager.default.createSymbolicLink(atPath: symlinkToDisk0.path, withDestinationPath: "/dev/disk0")
+
+        // Canonicalization resolves symlink and non-canonical paths to /dev/disk0
+        #expect(DiskProbe.normalizeTargetPath(symlinkToDisk0.path) == "/dev/disk0")
+        #expect(DiskProbe.normalizeTargetPath("//dev/disk0") == "/dev/disk0")
+        #expect(DiskProbe.normalizeTargetPath("/dev/../dev/disk0") == "/dev/disk0")
+
+        // Device detection catches symlink, non-canonical /dev paths, and /dev/null (S_IFCHR)
+        #expect(DiskProbe.isDevicePath(symlinkToDisk0.path) == true)
+        #expect(DiskProbe.isDevicePath("//dev/disk0") == true)
+        #expect(DiskProbe.isDevicePath("/dev/../dev/disk0") == true)
+        #expect(DiskProbe.isDevicePath("/dev/null") == true)
+
+        // Regular files are not device paths
+        let regularFile = dir.appendingPathComponent("regular.img")
+        try Data(repeating: 0, count: 4096).write(to: regularFile)
+        #expect(DiskProbe.isDevicePath(regularFile.path) == false)
+
+        // All destructive and mount/handoff entry points must fail closed on the symlink to /dev/disk0
+        #expect(throws: MontserratError.self) {
+            _ = try SafetyPolicy.validateBlockDevice(target: symlinkToDisk0.path)
+        }
+        #expect(throws: MontserratError.self) {
+            _ = try DiskFormatTool.format(target: symlinkToDisk0.path, options: FormatOptions(type: .ext4, force: true))
+        }
+        #expect(throws: MontserratError.self) {
+            _ = try DiskRepairTool.repair(target: symlinkToDisk0.path, autoFix: false)
+        }
+        #expect(throws: MontserratError.self) {
+            _ = try MountManager(stateDir: dir).mount(MountRequest(target: symlinkToDisk0.path, readOnly: true))
+        }
+        #expect(throws: MontserratError.self) {
+            _ = try RecoveryHandoff.prepareHandoff(target: symlinkToDisk0.path, baseDir: dir)
+        }
+        #expect(throws: MontserratError.self) {
+            try ContainerManager(stateDir: dir).formatLUKS(target: symlinkToDisk0.path, passphrase: "test")
+        }
+    }
+
+    @Test("Verify BackupBundleManager volume label sanitization blocks FUSE option injection")
+    func testBackupBundleLabelSanitization() {
+        let injected = "MyBackup,allow_other,rw\"'\\\n\r\0"
+        let clean = BackupBundleManager.sanitizeVolumeLabel(injected)
+        #expect(!clean.contains(","))
+        #expect(!clean.contains("\""))
+        #expect(!clean.contains("'"))
+        #expect(!clean.contains("\\"))
+        #expect(!clean.contains("\n"))
+        #expect(!clean.contains("\r"))
+        #expect(!clean.contains("\0"))
+        #expect(clean == "MyBackupallow_otherrw")
+
+        // Leading dashes and path traversal dots must be stripped
+        #expect(BackupBundleManager.sanitizeVolumeLabel("---evil") == "evil")
+        #expect(BackupBundleManager.sanitizeVolumeLabel("../etc/passwd") == "etc-passwd")
+        #expect(BackupBundleManager.sanitizeVolumeLabel(",,,---...") == "MacBackup")
+        #expect(BackupBundleManager.sanitizeVolumeLabel("Time Machine 2026") == "Time Machine 2026")
+    }
+
+    @Test("Verify NFSShareTool rejects option injection and invalid network specifications")
+    func testNFSShareToolNetworkValidation() {
+        // Valid IPv4, CIDR, IPv6, and hostnames
+        #expect(NFSShareTool.isValidAllowedNetwork("127.0.0.1") == true)
+        #expect(NFSShareTool.isValidAllowedNetwork("192.168.1.0/24") == true)
+        #expect(NFSShareTool.isValidAllowedNetwork("::1") == true)
+        #expect(NFSShareTool.isValidAllowedNetwork("workstation.local") == true)
+
+        // Injection payloads: leading dash, whitespace, control chars, shell/exports metacharacters
+        let invalidSpecs = [
+            "-maproot=root",
+            "-alldirs",
+            "127.0.0.1 -maproot=root",
+            "127.0.0.1\t-alldirs",
+            "127.0.0.1\n/ -maproot=root",
+            "127.0.0.1;id",
+            "127.0.0.1\"-rw",
+            ""
+        ]
+        for bad in invalidSpecs {
+            #expect(NFSShareTool.isValidAllowedNetwork(bad) == false)
+            #expect(throws: MontserratError.self) {
+                try NFSShareTool.exportShare(mountPoint: "/Volumes/TestVol", allowedNetwork: bad)
+            }
+        }
+    }
+
+    @Test("Verify LUKS2 Argon2 DoS parameter caps reject excessive memory and time costs")
+    func testArgon2DoSParameterCaps() {
+        let salt: [UInt8] = Array(repeating: 0xAB, count: 16)
+        var outKey = [UInt8](repeating: 0, count: 32)
+
+        // memory_kib > 1 GiB (1024 * 1024 KiB) must be rejected with -EINVAL
+        let rcMem = "pass".withCString { cPass in
+            cowfs_argon2_derive(COWFS_ARGON2_ID, cPass, 4, salt, salt.count, 2, (1024 * 1024) + 1, 1, &outKey, outKey.count)
+        }
+        #expect(rcMem == -EINVAL)
+
+        // time_cost > 64 must be rejected with -EINVAL
+        let rcTime = "pass".withCString { cPass in
+            cowfs_argon2_derive(COWFS_ARGON2_ID, cPass, 4, salt, salt.count, 65, 64, 1, &outKey, outKey.count)
+        }
+        #expect(rcTime == -EINVAL)
+    }
 }

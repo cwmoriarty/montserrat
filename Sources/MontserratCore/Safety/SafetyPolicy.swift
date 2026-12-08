@@ -47,10 +47,12 @@ public enum SafetyPolicy {
     }
 
     /// Fail-closed validation for a block device path (e.g. "/dev/disk4s1" or "disk0").
-    /// Rejects the operation if diskutil inspection fails or if the device is internal/protected.
+    /// Canonicalizes symlinks and non-canonical paths first, then rejects the operation if
+    /// diskutil inspection fails or if the device is internal/protected.
     @discardableResult
     public static func validateBlockDevice(target: String) throws -> (disk: DiskInfo, volume: VolumeInfo?) {
-        let cleanBsd = DiskProbe.cleanBSDName(target)
+        let canonical = DiskProbe.normalizeTargetPath(target)
+        let cleanBsd = DiskProbe.cleanBSDName(canonical)
         let wholeBsd = DiskProbe.extractWholeDiskBSDName(cleanBsd)
 
         let vol = DiskProbe.inspectVolume(bsdName: cleanBsd)
@@ -58,9 +60,9 @@ public enum SafetyPolicy {
 
         guard let disk = DiskProbe.inspectDisk(bsdName: resolvedWholeBsd) else {
             if isReservedInternalDiskName(wholeBsd) {
-                throw MontserratError.internalDiskProtected("\(target) is a reserved internal system disk.")
+                throw MontserratError.internalDiskProtected("\(canonical) is a reserved internal system disk.")
             }
-            throw MontserratError.diskNotFound("Unable to inspect device \(target) via diskutil; failing closed.")
+            throw MontserratError.diskNotFound("Unable to inspect device \(canonical) via diskutil; failing closed.")
         }
 
         try validate(disk: disk, volume: vol)
@@ -77,7 +79,8 @@ public enum SafetyPolicy {
 
     /// Verifies if a given device path is an internal or protected disk. Fails closed on probe failure.
     public static func isInternal(devicePath: String) -> Bool {
-        let cleanBsd = DiskProbe.cleanBSDName(devicePath)
+        let canonical = DiskProbe.normalizeTargetPath(devicePath)
+        let cleanBsd = DiskProbe.cleanBSDName(canonical)
         let wholeBsd = DiskProbe.extractWholeDiskBSDName(cleanBsd)
         if let disk = DiskProbe.inspectDisk(bsdName: wholeBsd) {
             return disk.isInternal || disk.isProtected

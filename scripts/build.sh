@@ -50,7 +50,7 @@ done
 
 # Homebrew builds already run inside a sandbox, and SwiftPM cannot nest its own
 # manifest sandbox inside it ("sandbox_apply: Operation not permitted").
-if [ -n "${HOMEBREW_PREFIX:-}" ] || [ -n "${HOMEBREW_CELLAR:-}" ] || [ "${MONTSERRAT_SWIFT_DISABLE_SANDBOX:-}" = "1" ]; then
+if [ -n "${HOMEBREW_BUILD_FROM_SOURCE:-}" ] || [ -n "${HOMEBREW_TEMP:-}" ] || [ "${MONTSERRAT_SWIFT_DISABLE_SANDBOX:-}" = "1" ]; then
     SWIFT_ARCH_ARGS+=(--disable-sandbox)
 fi
 

@@ -204,11 +204,11 @@ public final class MountManager: @unchecked Sendable {
         let targetPath = targetDevices.first ?? DiskProbe.normalizeTargetPath(request.target)
         let extraDevicePaths = Array(targetDevices.dropFirst())
         let sourceDescriptor = targetDevices.joined(separator: ",")
-        let isBlockDevice = targetPath.hasPrefix("/dev/")
+        let isBlockDevice = DiskProbe.isDevicePath(targetPath)
 
         // 1. Fail-closed safety validation for all block devices (including multi-vdev members)
         var volInfo: VolumeInfo? = nil
-        for (idx, devPath) in targetDevices.enumerated() where devPath.hasPrefix("/dev/") {
+        for (idx, devPath) in targetDevices.enumerated() where DiskProbe.isDevicePath(devPath) {
             let validated = try SafetyPolicy.validateBlockDevice(target: devPath)
             if idx == 0 {
                 volInfo = validated.volume

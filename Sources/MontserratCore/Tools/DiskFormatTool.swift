@@ -35,7 +35,7 @@ public enum DiskFormatTool {
             throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before formatting.")
         }
 
-        let isBlockDevice = normalizedTarget.hasPrefix("/dev/")
+        let isBlockDevice = DiskProbe.isDevicePath(normalizedTarget)
         if isBlockDevice {
             let validated = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
             if let vol = validated.volume, vol.isMounted {

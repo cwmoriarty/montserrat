@@ -130,7 +130,7 @@ static void blake2b_final(blake2b_ctx_t *S, uint8_t *out) {
     uint8_t full[64];
     for (size_t i = 0; i < 8U; i++) cfs_put_le64(full + i * 8U, S->h[i]);
     memcpy(out, full, S->outlen);
-    memset(full, 0, sizeof(full));
+    cowfs_secure_zero(full, sizeof(full));
 }
 
 static void blake2b_one(uint8_t *out, size_t outlen, const void *in, size_t inlen) {
@@ -174,8 +174,8 @@ static void blake2b_long(uint8_t *out, size_t outlen, const void *in, size_t inl
     }
     memcpy(v_in, v_out, 64U);
     blake2b_one(out, to_produce, v_in, 64U);
-    memset(v_in, 0, sizeof(v_in));
-    memset(v_out, 0, sizeof(v_out));
+    cowfs_secure_zero(v_in, sizeof(v_in));
+    cowfs_secure_zero(v_out, sizeof(v_out));
 }
 
 /* ---------------- Argon2 Block Compression G (RFC 9106 Section 3.5) ---------------- */
@@ -264,6 +264,9 @@ static void block_to_bytes(uint8_t raw[1024], const argon2_block_t *blk) {
     for (size_t i = 0; i < 128U; i++) cfs_put_le64(raw + i * 8U, blk->v[i]);
 }
 
+#define COWFS_ARGON2_MAX_TIME_COST  64U
+#define COWFS_ARGON2_MAX_MEMORY_KIB (1024U * 1024U) /* 1 GiB */
+
 int cowfs_argon2_derive(
     cowfs_argon2_variant_t variant,
     const char *pass,
@@ -277,8 +280,9 @@ int cowfs_argon2_derive(
     size_t out_len
 ) {
     if (!salt || salt_len < 8U || !out_key || out_len < 4U) return -EINVAL;
-    if (time_cost < 1U || parallelism < 1U || parallelism > 64U) return -EINVAL;
-    if (memory_kib < 8U * parallelism || memory_kib > (4U * 1024U * 1024U)) return -EINVAL;
+    if (time_cost < 1U || time_cost > COWFS_ARGON2_MAX_TIME_COST ||
+        parallelism < 1U || parallelism > 64U) return -EINVAL;
+    if (memory_kib < 8U * parallelism || memory_kib > COWFS_ARGON2_MAX_MEMORY_KIB) return -EINVAL;
 
     uint32_t type_val = (uint32_t)variant; /* 0 = d, 1 = i, 2 = id */
     if (type_val > 2U) return -EINVAL;
@@ -400,10 +404,10 @@ int cowfs_argon2_derive(
     block_to_bytes(tmp_raw, &final_blk);
     blake2b_long(out_key, out_len, tmp_raw, 1024U);
 
-    memset(tmp_raw, 0, sizeof(tmp_raw));
-    memset(&final_blk, 0, sizeof(final_blk));
-    memset(h0_plus, 0, sizeof(h0_plus));
-    memset(mem, 0, (size_t)m_prime * sizeof(argon2_block_t));
+    cowfs_secure_zero(tmp_raw, sizeof(tmp_raw));
+    cowfs_secure_zero(&final_blk, sizeof(final_blk));
+    cowfs_secure_zero(h0_plus, sizeof(h0_plus));
+    cowfs_secure_zero(mem, (size_t)m_prime * sizeof(argon2_block_t));
     free(mem);
     return 0;
 }

@@ -242,6 +242,36 @@ public final class BackupBundleManager: @unchecked Sendable {
         }
     }
 
+    /// Sanitizes an untrusted volume label before passing it to FUSE `-o volname=...`
+    /// or creating a `/Volumes/<label>` mount point.
+    /// Strips `,`, `"`, `'`, `\`, control characters, leading `-`, and non-allowlisted characters.
+    public static func sanitizeVolumeLabel(_ raw: String, fallback: String = "MacBackup") -> String {
+        var cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: ",", with: "")
+
+        cleaned = String(cleaned.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) && scalar.value >= 0x20 && scalar.value != 0x7F
+        })
+
+        cleaned = cleaned.replacingOccurrences(
+            of: "[^A-Za-z0-9._ -]",
+            with: "",
+            options: .regularExpression
+        )
+
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("-") || cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
     /// Mounts a `.sparsebundle`, `.backupbundle`, `.sparseimage`, `.dmg`, `Backups.backupdb` drive, or APFS snapshot timeline read-only.
     /// If the sparsebundle contains a Linux/NTFS filesystem instead of HFS/HFS+/APFS, falls back to `montserrat-mapper --mode sparsebundle`.
     public func mountBackup(
@@ -252,6 +282,10 @@ public final class BackupBundleManager: @unchecked Sendable {
         password: String? = nil,
         readWrite: Bool = false
     ) throws -> UnlockedContainerSession {
+        let target = DiskProbe.normalizeTargetPath(target)
+        if DiskProbe.isDevicePath(target) {
+            _ = try SafetyPolicy.validateBlockDevice(target: target)
+        }
         let info = try inspectBackup(target: target, password: password)
         if readWrite {
             guard snapshotName == nil, password == nil, info.canMountReadWrite else {
@@ -278,11 +312,7 @@ public final class BackupBundleManager: @unchecked Sendable {
                 throw MontserratError.engineNotFound("apple-explorer-mount")
             }
 
-            let sanitized = info.label
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: ":", with: "-")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let baseLabel = sanitized.isEmpty ? "MacBackup" : sanitized
+            let baseLabel = Self.sanitizeVolumeLabel(info.label, fallback: "MacBackup")
 
             let destURL: URL
             if let mountPoint {
