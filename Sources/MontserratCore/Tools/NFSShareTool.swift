@@ -35,6 +35,20 @@ public enum NFSShareTool {
         return kept.isEmpty ? "" : (kept.joined(separator: "\n") + "\n")
     }
 
+    /// Strictly validates an NFS client/network specification for `/etc/exports`.
+    /// Rejects whitespace, control characters, leading `-` (which would inject export flags),
+    /// and any character outside `[A-Za-z0-9.:/-]`.
+    public static func isValidAllowedNetwork(_ network: String) -> Bool {
+        guard !network.isEmpty, !network.hasPrefix("-") else { return false }
+        guard network.range(of: "^[A-Za-z0-9.:/-]+$", options: .regularExpression) != nil else {
+            return false
+        }
+        return network.unicodeScalars.allSatisfy {
+            !CharacterSet.whitespacesAndNewlines.contains($0) &&
+            !CharacterSet.controlCharacters.contains($0)
+        }
+    }
+
     /// Re-exports a mounted Montserrat volume via macOS nfsd.
     /// Defaults to localhost (127.0.0.1) without -alldirs unless explicitly specified.
     public static func exportShare(
@@ -44,8 +58,14 @@ public enum NFSShareTool {
         readOnly: Bool = true
     ) throws {
         let cleanPath = URL(fileURLWithPath: mountPoint).standardized.path
-        guard !cleanPath.contains("\n") && !cleanPath.contains("\"") && !allowedNetwork.contains("\n") else {
-            throw MontserratError.mountFailed(cleanPath, details: "Invalid characters in NFS export parameters.")
+        let hasInvalidPathChars = cleanPath.contains("\"") || cleanPath.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || $0 == "\n" || $0 == "\r"
+        }
+        guard !hasInvalidPathChars else {
+            throw MontserratError.mountFailed(cleanPath, details: "Invalid characters in NFS export mount path.")
+        }
+        guard isValidAllowedNetwork(allowedNetwork) else {
+            throw MontserratError.mountFailed(cleanPath, details: "Invalid characters or option injection in NFS allowedNetwork: '\(allowedNetwork)'.")
         }
         guard MountTable.isMountPoint(cleanPath) else {
             throw MontserratError.mountFailed(cleanPath, details: "Target is not currently mounted.")

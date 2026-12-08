@@ -2218,6 +2218,22 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         }
     }
 
+    private static func taskOptionTokens(from options: FSTaskOptions) -> [String] {
+        options.taskOptions.flatMap { raw in
+            raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        }
+    }
+
+    private static func requestsReadOnly(options: FSTaskOptions) -> Bool {
+        let tokens = taskOptionTokens(from: options)
+        return tokens.contains("rdonly") || tokens.contains("ro") || tokens.contains("-r")
+    }
+
+    private static func requestsReadWrite(options: FSTaskOptions) -> Bool {
+        let tokens = taskOptionTokens(from: options)
+        return tokens.contains("rw")
+    }
+
     public func loadResource(
         resource: FSResource,
         options: FSTaskOptions,
@@ -2236,7 +2252,9 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         }
         let volumeID = FSVolume.Identifier()
         let volumeName = FSFileName(string: probe.label ?? probe.fileSystem.displayName)
-        let readOnly = !blockResource.isWritable || probe.fileSystem.isReadOnlySupported
+        let requestedReadOnly = Self.requestsReadOnly(options: options)
+        let requestedReadWrite = Self.requestsReadWrite(options: options)
+        let readOnly = !blockResource.isWritable || probe.fileSystem.isReadOnlySupported || requestedReadOnly
 
         if probe.fileSystem.isCowFS {
             let cowKind: cowfs_kind_t = (probe.fileSystem == .xfs) ? COWFS_KIND_XFS : COWFS_KIND_BTRFS
@@ -2257,7 +2275,14 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         }
 
         if probe.fileSystem == .hfs || probe.fileSystem == .hfsplus {
-            let wantReadOnly = (probe.fileSystem == .hfs) ? true : readOnly
+            // Fail closed: Classic HFS is always read-only, and HFS+ defaults to read-only
+            // unless explicitly requested as rw AND verified clean/unjournaled/non-Time-Machine.
+            let devPath = "/dev/\(blockResource.bsdName)"
+            let allowHFSPlusRW = (probe.fileSystem == .hfsplus) &&
+                                 !readOnly &&
+                                 requestedReadWrite &&
+                                 BackupBundleManager.shared.canMountReadWrite(target: devPath)
+            let wantReadOnly = !allowHFSPlusRW
             var appleVol = AppleExplorerFSVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,

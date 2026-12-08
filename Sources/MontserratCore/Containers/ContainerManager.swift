@@ -188,11 +188,11 @@ public final class ContainerManager: @unchecked Sendable {
     }
 
     public func formatLUKS(target: String, passphrase: String, label: String = "", totalBytesIfFile: UInt64 = 0) throws {
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
-        if isBlockDevice {
-            _ = try SafetyPolicy.validateBlockDevice(target: target)
+        let normalizedTarget = DiskProbe.normalizeTargetPath(target)
+        if DiskProbe.isDevicePath(normalizedTarget) {
+            _ = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
         }
-        let rc = target.withCString { cTarget in
+        let rc = normalizedTarget.withCString { cTarget in
             passphrase.withCString { cPass in
                 label.withCString { cLabel in
                     cowfs_luks_format(cTarget, cPass, cLabel, totalBytesIfFile)
@@ -232,8 +232,8 @@ public final class ContainerManager: @unchecked Sendable {
         readOnly: Bool = false,
         mountInnerVolume: Bool = true
     ) throws -> UnlockedContainerSession {
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
-        if isBlockDevice {
+        let target = DiskProbe.normalizeTargetPath(target)
+        if DiskProbe.isDevicePath(target) {
             _ = try SafetyPolicy.validateBlockDevice(target: target)
         }
 
@@ -375,8 +375,8 @@ public final class ContainerManager: @unchecked Sendable {
         readOnly: Bool = false,
         mountVolumes: Bool = true
     ) throws -> [UnlockedContainerSession] {
-        let isBlockDevice = target.hasPrefix("/dev/") || target.hasPrefix("disk")
-        if isBlockDevice {
+        let target = DiskProbe.normalizeTargetPath(target)
+        if DiskProbe.isDevicePath(target) {
             _ = try SafetyPolicy.validateBlockDevice(target: target)
         }
 
@@ -475,7 +475,8 @@ public final class ContainerManager: @unchecked Sendable {
         guard !pvPaths.isEmpty else {
             throw MontserratError.diskNotFound("At least one LVM2 physical volume path is required.")
         }
-        for pv in pvPaths where pv.hasPrefix("/dev/") || pv.hasPrefix("disk") {
+        let pvPaths = pvPaths.map { DiskProbe.normalizeTargetPath($0) }
+        for pv in pvPaths where DiskProbe.isDevicePath(pv) {
             _ = try SafetyPolicy.validateBlockDevice(target: pv)
         }
 
@@ -630,7 +631,8 @@ public final class ContainerManager: @unchecked Sendable {
         guard !memberPaths.isEmpty else {
             throw MontserratError.diskNotFound("Provide at least one Linux RAID member partition.")
         }
-        for m in memberPaths where m.hasPrefix("/dev/") || m.hasPrefix("disk") {
+        let memberPaths = memberPaths.map { DiskProbe.normalizeTargetPath($0) }
+        for m in memberPaths where DiskProbe.isDevicePath(m) {
             _ = try SafetyPolicy.validateBlockDevice(target: m)
         }
 

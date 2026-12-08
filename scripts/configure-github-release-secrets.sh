@@ -49,8 +49,8 @@ echo "==> Validating release signing inputs"
 [ -n "$P12_PW" ] || die "set the .p12 password in \$$P12_PW_ENV"
 check_p12() {
     local f="$1" want="$2" subj
-    subj="$(openssl pkcs12 -in "$f" -nokeys -passin "pass:$P12_PW" -legacy 2>/dev/null | openssl x509 -noout -subject 2>/dev/null \
-        || openssl pkcs12 -in "$f" -nokeys -passin "pass:$P12_PW" 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)" \
+    subj="$(openssl pkcs12 -in "$f" -nokeys -passin "env:$P12_PW_ENV" -legacy 2>/dev/null | openssl x509 -noout -subject 2>/dev/null \
+        || openssl pkcs12 -in "$f" -nokeys -passin "env:$P12_PW_ENV" 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)" \
         || die "cannot open $f (wrong password or not PKCS#12)"
     echo "$subj" | grep -q "$want" || die "$f is not a '$want' certificate ($subj)"
     ok "$want certificate: $(basename "$f")"

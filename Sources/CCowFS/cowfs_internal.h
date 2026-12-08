@@ -1,6 +1,10 @@
 #ifndef MONTSERRAT_COWFS_INTERNAL_H
 #define MONTSERRAT_COWFS_INTERNAL_H
 
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+
 #include "include/cowfs_bridge.h"
 #include <errno.h>
 #include <pthread.h>
@@ -9,6 +13,18 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+
+static inline void cowfs_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+#if defined(__APPLE__) || defined(__STDC_LIB_EXT1__)
+    (void)memset_s(ptr, len, 0, len);
+#else
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+#endif
+}
 
 #ifndef EUCLEAN
 #ifdef EFTYPE

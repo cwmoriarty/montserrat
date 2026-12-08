@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public enum DiskProbe {
     /// Normalizes a device string (e.g. "/dev/rdisk4s1" or "/dev/disk4s1") into a bare BSD name ("disk4s1")
@@ -42,13 +45,44 @@ public enum DiskProbe {
         return true
     }
 
-    /// Prepends `/dev/` to bare BSD device names (`disk4s1` -> `/dev/disk4s1`) while leaving file paths intact.
+    /// Canonicalizes a target path by normalizing bare BSD device names (`disk4s1` -> `/dev/disk4s1`),
+    /// resolving symlinks and `//`/`..` via `realpath()`, and standardizing non-existent paths.
     public static func normalizeTargetPath(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
         if isBareBSDDeviceName(trimmed) {
             return "/dev/\(trimmed)"
         }
-        return trimmed
+        #if canImport(Darwin)
+        if let resolved = Darwin.realpath(trimmed, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        #endif
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardized.path
+        }
+        return (trimmed as NSString).standardizingPath
+    }
+
+    /// Returns true if `raw` resolves to a `/dev/*` path or to a block/character device node (`S_ISBLK`/`S_ISCHR`).
+    /// Used to prevent symlink, non-canonical path (`//dev/disk0`, `/dev/../dev/disk0`), or `mknod` bypasses
+    /// of `SafetyPolicy.validateBlockDevice`.
+    public static func isDevicePath(_ raw: String) -> Bool {
+        let canonical = normalizeTargetPath(raw)
+        if canonical.hasPrefix("/dev/") {
+            return true
+        }
+        #if canImport(Darwin)
+        var st = stat()
+        if stat(canonical, &st) == 0 {
+            let modeType = st.st_mode & S_IFMT
+            if modeType == S_IFBLK || modeType == S_IFCHR {
+                return true
+            }
+        }
+        #endif
+        return false
     }
 
     /// Extracts the parent whole-disk BSD name from a slice BSD name (e.g. "disk4s1" -> "disk4")

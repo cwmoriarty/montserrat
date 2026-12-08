@@ -483,7 +483,7 @@ struct MontserratCLI {
         let isFlash = args.contains("--flash") || args.contains("--sd-card")
 
         // Fail-closed safety validation before prompting so internal disks are rejected immediately
-        let isBlockDevice = target.hasPrefix("/dev/")
+        let isBlockDevice = DiskProbe.isDevicePath(target)
         if isBlockDevice {
             let validated = try SafetyPolicy.validateBlockDevice(target: target)
             if let vol = validated.volume, vol.isMounted {
@@ -559,7 +559,7 @@ struct MontserratCLI {
                 return
             }
             print("Starting montserratd auto-mount daemon in background...")
-            if let daemonPath = EngineRegistry.findBinary("montserratd", requireRootOwned: false) {
+            if let daemonPath = EngineRegistry.findBinary("montserratd") {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: daemonPath)
                 proc.arguments = []
@@ -568,15 +568,24 @@ struct MontserratCLI {
                 try proc.run()
                 print("Started montserratd (pid: \(proc.processIdentifier)).")
             } else {
-                print("montserratd binary not found. Build it with ./scripts/build.sh")
+                if PrivilegeManager.isRoot {
+                    fputs("Error: Refusing to run montserratd from a non-root-owned path.\n", stderr)
+                } else {
+                    print("montserratd binary not found. Build it with ./scripts/build.sh")
+                }
                 exit(1)
             }
         case "install":
-            if let daemonPath = EngineRegistry.findBinary("montserratd", requireRootOwned: false) {
+            if let daemonPath = EngineRegistry.findBinary("montserratd") {
                 try PrivilegeManager.installDaemon(daemonExecutablePath: daemonPath)
                 print("Installed and loaded com.cwmoriarty.montserratd in \(EngineRegistry.privilegedSupportDir)")
             } else {
-                print("montserratd binary not found.")
+                if PrivilegeManager.isRoot {
+                    fputs("Error: Refusing to install montserratd from a non-root-owned path (such as a user-owned Homebrew prefix).\n", stderr)
+                    fputs("Install Montserrat from the signed .pkg or root-owned /Applications/Montserrat.app before running 'sudo montserrat daemon install'.\n", stderr)
+                } else {
+                    print("montserratd binary not found.")
+                }
                 exit(1)
             }
         case "uninstall":
