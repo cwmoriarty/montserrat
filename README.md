@@ -17,7 +17,8 @@ Mount, read, write, check, and format Linux, Windows NTFS, and archival drives o
    - **App download (easiest):** Download `Montserrat-<version>.dmg` from [Releases](https://github.com/cwmoriarty/montserrat/releases/latest) (Developer ID signed and notarized) and drag `Montserrat.app` to `/Applications`.
    - **Homebrew:**
      ```bash
-     brew install cwmoriarty/tap/montserrat
+     brew install --cask cwmoriarty/tap/montserrat   # menu bar app + CLI
+     brew install cwmoriarty/tap/montserrat          # CLI only
      ```
 
      > [!NOTE]

@@ -1,6 +1,10 @@
 import Foundation
-#if canImport(AppKit)
-import AppKit
+#if canImport(Darwin)
+import Darwin
+#endif
+#if canImport(IOKit)
+import IOKit
+import IOKit.pwr_mgt
 #endif
 
 public final class SyncManager: @unchecked Sendable {
@@ -8,14 +12,38 @@ public final class SyncManager: @unchecked Sendable {
 
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.cwmoriarty.montserrat.sync", qos: .utility)
+    private let powerQueue = DispatchQueue(label: "com.cwmoriarty.montserrat.power", qos: .utility)
     private var isRunning = false
 
+    #if canImport(IOKit)
+    // IOKit system power message constants (defined as C macros in <IOKit/IOMessage.h>)
+    private static let messageCanSystemSleep: UInt32 = 0xE000_0270
+    private static let messageSystemWillSleep: UInt32 = 0xE000_0280
+    private static let messageSystemHasPoweredOn: UInt32 = 0xE000_0300
+
+    private var rootPowerDomain: io_connect_t = 0
+    private var powerNotificationPort: IONotificationPortRef?
+    private var powerNotifier: io_object_t = 0
+    #endif
+
     public init() {
-        setupPowerNotifications()
+        powerQueue.async { [weak self] in
+            self?.registerPowerNotificationsLocked()
+        }
     }
 
-    /// Starts periodic background flushing (default every 15 seconds)
+    deinit {
+        #if canImport(IOKit)
+        deregisterPowerNotificationsLocked()
+        #endif
+    }
+
+    /// Starts periodic background flushing (default every 15 seconds) and ensures IOKit sleep hooks are registered.
     public func start(intervalSeconds: Double = 15.0) {
+        powerQueue.async { [weak self] in
+            self?.registerPowerNotificationsLocked()
+        }
+
         queue.async { [weak self] in
             guard let self = self, !self.isRunning else { return }
             self.isRunning = true
@@ -30,12 +58,19 @@ public final class SyncManager: @unchecked Sendable {
         }
     }
 
-    /// Stops periodic flushing
+    /// Stops periodic flushing and cleanly deregisters IOKit system power notifications.
     public func stop() {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self = self else { return }
             self.isRunning = false
             self.timer?.cancel()
             self.timer = nil
+        }
+
+        powerQueue.sync {
+            #if canImport(IOKit)
+            self.deregisterPowerNotificationsLocked()
+            #endif
         }
     }
 
@@ -69,19 +104,72 @@ public final class SyncManager: @unchecked Sendable {
         #endif
     }
 
-    private func setupPowerNotifications() {
-        #if canImport(AppKit)
-        let center = NSWorkspace.shared.notificationCenter
+    #if canImport(IOKit)
+    private func registerPowerNotificationsLocked() {
+        guard rootPowerDomain == 0 else { return }
 
-        // Before system goes to sleep: commit hardware barrier immediately
-        center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.performFullBarrierSync()
+        var port: IONotificationPortRef?
+        var notifier: io_object_t = 0
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+
+        let callback: IOServiceInterestCallback = { refcon, _, messageType, messageArgument in
+            guard let refcon = refcon else { return }
+            let manager = Unmanaged<SyncManager>.fromOpaque(refcon).takeUnretainedValue()
+            manager.handlePowerMessage(messageType: messageType, messageArgument: messageArgument)
         }
 
-        // On wake: asynchronous flush
-        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.performPeriodicSync()
+        let domain = IORegisterForSystemPower(refcon, &port, callback, &notifier)
+        guard domain != 0, let notificationPort = port else {
+            if let port = port {
+                IONotificationPortDestroy(port)
+            }
+            if domain != 0 {
+                IOServiceClose(domain)
+            }
+            return
         }
-        #endif
+
+        IONotificationPortSetDispatchQueue(notificationPort, powerQueue)
+        self.rootPowerDomain = domain
+        self.powerNotificationPort = notificationPort
+        self.powerNotifier = notifier
     }
+
+    private func deregisterPowerNotificationsLocked() {
+        if let port = powerNotificationPort {
+            IONotificationPortSetDispatchQueue(port, nil)
+        }
+        if powerNotifier != 0 {
+            IODeregisterForSystemPower(&powerNotifier)
+            powerNotifier = 0
+        }
+        if let port = powerNotificationPort {
+            IONotificationPortDestroy(port)
+            powerNotificationPort = nil
+        }
+        if rootPowerDomain != 0 {
+            IOServiceClose(rootPowerDomain)
+            rootPowerDomain = 0
+        }
+    }
+
+    private func handlePowerMessage(messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) {
+        switch messageType {
+        case Self.messageCanSystemSleep:
+            performFullBarrierSync()
+            if rootPowerDomain != 0 {
+                IOAllowPowerChange(rootPowerDomain, Int(bitPattern: messageArgument))
+            }
+        case Self.messageSystemWillSleep:
+            performFullBarrierSync()
+            if rootPowerDomain != 0 {
+                IOAllowPowerChange(rootPowerDomain, Int(bitPattern: messageArgument))
+            }
+        case Self.messageSystemHasPoweredOn:
+            performPeriodicSync()
+        default:
+            break
+        }
+    }
+    #endif
 }

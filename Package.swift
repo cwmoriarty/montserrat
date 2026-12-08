@@ -114,7 +114,10 @@ let package = Package(
         .target(
             name: "MontserratCore",
             dependencies: ["CLegacyFS", "CAppleExplorer", "CCowFS"],
-            path: "Sources/MontserratCore"
+            path: "Sources/MontserratCore",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
         ),
         .target(
             name: "MontserratFSKit",

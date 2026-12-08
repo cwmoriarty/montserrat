@@ -14,6 +14,8 @@ struct DiskMenuView: View {
     @State private var luksReadOnly = false
     @State private var showingRepairConfirmation = false
     @State private var repairTarget = ""
+    @State private var showingZFSPoolSheet = false
+    @State private var selectedZFSDevices: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -71,13 +73,20 @@ struct DiskMenuView: View {
 
                 Spacer()
 
-                Button("Mount Backup...") {
-                    model.chooseAndMountBackupBundle()
+                Menu("Mount...") {
+                    Button("Mount Backup...") {
+                        model.chooseAndMountBackupBundle()
+                    }
+                    Button("Mount ZFS Pool...") {
+                        selectedZFSDevices = defaultZFSSelection()
+                        showingZFSPoolSheet = true
+                    }
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
                 .controlSize(.mini)
                 .font(.system(size: 10))
-                .help("Mount a .sparsebundle, .backupbundle, .dmg, Backups.backupdb, or APFS snapshot timeline")
+                .fixedSize()
+                .help("Mount a backup bundle, disk image, or multi-disk OpenZFS pool")
 
                 Button(model.daemonLoaded ? "Uninstall Daemon" : "Install Daemon") {
                     model.toggleDaemonInstall()
@@ -170,6 +179,12 @@ struct DiskMenuView: View {
                                 onRequestRepair: { bsd in
                                     repairTarget = "/dev/\(bsd)"
                                     showingRepairConfirmation = true
+                                },
+                                onMountZFSPool: { bsd in
+                                    var initial = defaultZFSSelection()
+                                    initial.insert("/dev/\(bsd)")
+                                    selectedZFSDevices = initial
+                                    showingZFSPoolSheet = true
                                 }
                             )
                         }
@@ -258,10 +273,31 @@ struct DiskMenuView: View {
                 }
             )
         }
+        .sheet(isPresented: $showingZFSPoolSheet) {
+            MountZFSPoolSheet(
+                disks: model.disks,
+                selectedDevices: $selectedZFSDevices,
+                onCancel: { showingZFSPoolSheet = false },
+                onMount: { orderedTargets in
+                    showingZFSPoolSheet = false
+                    model.mountZFSPool(targets: orderedTargets)
+                }
+            )
+        }
         .popover(isPresented: $showingLogs) {
             LogView(logs: model.logs)
                 .frame(width: 480, height: 280)
         }
+    }
+
+    private func defaultZFSSelection() -> Set<String> {
+        var selection = Set<String>()
+        for disk in model.disks {
+            for vol in disk.volumes where vol.fileSystem.kind == .zfs && !vol.isMounted {
+                selection.insert("/dev/\(vol.bsdName)")
+            }
+        }
+        return selection
     }
 }
 
@@ -357,6 +393,7 @@ struct DiskCard: View {
     let onFormat: (String) -> Void
     let onUnlockLUKS: (String) -> Void
     let onRequestRepair: (String) -> Void
+    let onMountZFSPool: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -388,7 +425,8 @@ struct DiskCard: View {
                     model: model,
                     onFormat: { onFormat(vol.bsdName) },
                     onUnlockLUKS: { onUnlockLUKS(vol.bsdName) },
-                    onRequestRepair: { onRequestRepair(vol.bsdName) }
+                    onRequestRepair: { onRequestRepair(vol.bsdName) },
+                    onMountZFSPool: { onMountZFSPool(vol.bsdName) }
                 )
             }
         }
@@ -408,6 +446,7 @@ struct VolumeRow: View {
     let onFormat: () -> Void
     let onUnlockLUKS: () -> Void
     let onRequestRepair: () -> Void
+    let onMountZFSPool: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -534,6 +573,12 @@ struct VolumeRow: View {
                 .font(.system(size: 10, weight: .semibold))
 
                 Menu {
+                    if vol.fileSystem.kind == .zfs {
+                        Button("Mount ZFS Pool...") {
+                            onMountZFSPool()
+                        }
+                        Divider()
+                    }
                     if model.testDiskNGPath != nil {
                         Button("Recover Partition (TestDisk-NG)") {
                             model.openInTestDiskNG(target: "/dev/\(vol.bsdName)", preferPhotoRec: false)
@@ -772,6 +817,158 @@ struct UnlockLUKSSheet: View {
         }
         .padding(16)
         .frame(width: 340)
+    }
+}
+
+struct MountZFSPoolSheet: View {
+    let disks: [DiskInfo]
+    @Binding var selectedDevices: Set<String>
+    let onCancel: () -> Void
+    let onMount: ([String]) -> Void
+
+    private struct CandidatePartition: Identifiable {
+        let id: String
+        let devPath: String
+        let bsdName: String
+        let diskName: String
+        let label: String?
+        let fsName: String
+        let isZFS: Bool
+        let sizeText: String
+    }
+
+    private var candidates: [CandidatePartition] {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+
+        var items: [CandidatePartition] = []
+        for disk in disks {
+            for vol in disk.volumes {
+                let devPath = "/dev/\(vol.bsdName)"
+                items.append(
+                    CandidatePartition(
+                        id: devPath,
+                        devPath: devPath,
+                        bsdName: vol.bsdName,
+                        diskName: disk.name,
+                        label: vol.fileSystem.label,
+                        fsName: vol.fileSystem.kind.displayName.uppercased(),
+                        isZFS: vol.fileSystem.kind == .zfs,
+                        sizeText: formatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max))))
+                    )
+                )
+            }
+        }
+        return items.sorted { lhs, rhs in
+            if lhs.isZFS != rhs.isZFS {
+                return lhs.isZFS
+            }
+            return lhs.bsdName.localizedStandardCompare(rhs.bsdName) == .orderedAscending
+        }
+    }
+
+    private var orderedSelectedTargets: [String] {
+        candidates.map(\.devPath).filter { selectedDevices.contains($0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Mount Multi-Disk OpenZFS Pool")
+                    .font(.system(size: 13, weight: .semibold))
+
+                Text("Select two or more external partitions that belong to the same ZFS pool (stripe, mirror, or RAID-Z1/Z2).")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if candidates.isEmpty {
+                Text("No external partitions detected. Connect your pool drives and refresh.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(NSColor.controlBackgroundColor))
+                    .cornerRadius(6)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(candidates) { item in
+                            Toggle(isOn: Binding(
+                                get: { selectedDevices.contains(item.devPath) },
+                                set: { isOn in
+                                    if isOn {
+                                        selectedDevices.insert(item.devPath)
+                                    } else {
+                                        selectedDevices.remove(item.devPath)
+                                    }
+                                }
+                            )) {
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(item.bsdName)
+                                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                .foregroundColor(.primary)
+
+                                            if let label = item.label, !label.isEmpty {
+                                                Text(label)
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
+                                            }
+
+                                            Text(item.fsName)
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                .foregroundColor(item.isZFS ? .accentColor : .secondary)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Color(NSColor.quaternaryLabelColor))
+                                                .cornerRadius(3)
+                                        }
+
+                                        Text("\(item.diskName) • \(item.sizeText)")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(6)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+
+            HStack(spacing: 8) {
+                Text("\(orderedSelectedTargets.count) selected (2+ required)")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+
+                Button("Mount Pool") {
+                    onMount(orderedSelectedTargets)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(orderedSelectedTargets.count < 2)
+            }
+            .padding(.top, 4)
+        }
+        .padding(16)
+        .frame(width: 400)
     }
 }
 
