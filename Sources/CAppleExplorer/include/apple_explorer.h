@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AEX_VERSION "0.3.0"
+#define AEX_VERSION "0.3.1"
 
 typedef enum {
     AEX_CONTAINER_RAW          = 0,
@@ -70,6 +70,7 @@ typedef struct {
     aex_fs_kind_t        primary_fs;
     int                  has_backups_db;
     int                  has_apfs_snapshots;
+    int                  can_mount_rw;
     char                 primary_label[128];
 } aex_probe_info_t;
 

@@ -1210,16 +1210,17 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         var totalBytes: UInt64 = 0
         var usedBytes: UInt64 = 0
         var blockSz: UInt32 = 4096
-        _ = aex_statfs(h, &totalBytes, &usedBytes, &blockSz)
+        let rc = aex_statfs(h, &totalBytes, &usedBytes, &blockSz)
         let bsize = max(Int(blockSz), 512)
+        let freeBytes = (rc == 0 && totalBytes >= usedBytes) ? (totalBytes - usedBytes) : 0
         stat.blockSize = bsize
         stat.ioSize = max(bsize * 16, 65536)
         stat.totalBlocks = totalBytes / UInt64(bsize)
-        stat.freeBlocks = 0
-        stat.availableBlocks = 0
+        stat.freeBlocks = freeBytes / UInt64(bsize)
+        stat.availableBlocks = freeBytes / UInt64(bsize)
         stat.totalBytes = totalBytes
-        stat.freeBytes = 0
-        stat.availableBytes = 0
+        stat.freeBytes = freeBytes
+        stat.availableBytes = freeBytes
         return stat
     }
 

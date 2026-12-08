@@ -15,15 +15,19 @@ public final class AppModel: ObservableObject {
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
+    @Published public var writableHFSPlusTargets: Set<String> = []
     @Published public var selectedDiskForRepair: String? = nil
     @Published public var statusMessage: String = "Ready"
+    @Published public var lastError: String? = nil
+    @Published public var isRefreshing: Bool = false
     @Published public var logs: [String] = []
 
     private let watcher = DiskWatcher()
     private let mountManager = MountManager.shared
+    private var refreshGeneration: UInt64 = 0
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
     }
 
     public init() {
@@ -32,13 +36,53 @@ public final class AppModel: ObservableObject {
         startWatcher()
     }
 
-    public func refresh() {
-        self.disks = DiskProbe.listDisks(includeInternal: false)
-        self.activeMounts = mountManager.activeMounts()
-        self.containerSessions = ContainerManager.shared.activeSessions()
-        self.daemonLoaded = PrivilegeManager.isDaemonLoaded()
-        self.testDiskNGPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
-        self.photoRecNGPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
+    public func clearError() {
+        lastError = nil
+    }
+
+    public func canMountHFSPlusReadWrite(target: String) -> Bool {
+        writableHFSPlusTargets.contains(target)
+    }
+
+    public func refresh(onComplete: (@MainActor () -> Void)? = nil) {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        isRefreshing = true
+        let mountManager = self.mountManager
+
+        Task.detached {
+            let disks = DiskProbe.listDisks(includeInternal: false)
+            let activeMounts = mountManager.activeMounts()
+            let containerSessions = ContainerManager.shared.activeSessions()
+            let daemonLoaded = PrivilegeManager.isDaemonLoaded()
+            let testDiskNGPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
+            let photoRecNGPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
+
+            var writableHFSPlus = Set<String>()
+            for disk in disks {
+                for vol in disk.volumes where vol.fileSystem.kind == .hfsplus && !vol.isMounted {
+                    let target = "/dev/\(vol.bsdName)"
+                    if BackupBundleManager.shared.canMountReadWrite(target: target) {
+                        writableHFSPlus.insert(target)
+                    }
+                }
+            }
+
+            let writableHFSPlusSnapshot = writableHFSPlus
+
+            await MainActor.run { [weak self] in
+                guard let self = self, self.refreshGeneration == generation else { return }
+                self.disks = disks
+                self.activeMounts = activeMounts
+                self.containerSessions = containerSessions
+                self.daemonLoaded = daemonLoaded
+                self.testDiskNGPath = testDiskNGPath
+                self.photoRecNGPath = photoRecNGPath
+                self.writableHFSPlusTargets = writableHFSPlusSnapshot
+                self.isRefreshing = false
+                onComplete?()
+            }
+        }
     }
 
     private func startWatcher() {
@@ -46,9 +90,11 @@ public final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.log("Disk event: \(bsdName) -> \(event)")
-                self.refresh()
-                if event == .appeared, self.autoMountEnabled, !self.daemonLoaded {
-                    self.autoMountNewDevice(bsdName: bsdName)
+                self.refresh { [weak self] in
+                    guard let self = self else { return }
+                    if event == .appeared, self.autoMountEnabled, !self.daemonLoaded {
+                        self.autoMountNewDevice(bsdName: bsdName)
+                    }
                 }
             }
         }
@@ -62,6 +108,7 @@ public final class AppModel: ObservableObject {
         for disk in targetDisks {
             for vol in disk.volumes where vol.fileSystem.kind.isMountableByMontserrat && !vol.isMounted {
                 let needsRO = vol.fileSystem.kind.isReadOnlySupported ||
+                              vol.fileSystem.kind.supportsOptInReadWrite ||
                               vol.fileSystem.state == .needsRecovery ||
                               vol.fileSystem.state == .needsCheck ||
                               vol.fileSystem.state == .backupSuperblockRecoverable
@@ -101,6 +148,7 @@ public final class AppModel: ObservableObject {
 
     public func mount(target: String, readOnly: Bool = false) {
         let fakeroot = useFakeroot
+        lastError = nil
         log("Mounting \(target) (RO: \(readOnly), fakeroot: \(fakeroot))...")
         statusMessage = "Mounting \(target)..."
         Task.detached {
@@ -138,7 +186,8 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Mount failed: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Mount failed"
                     NotificationManager.shared.post(
                         event: .mountFailed(volume: target, error: error.localizedDescription)
                     )
@@ -148,6 +197,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func unmount(target: String) {
+        lastError = nil
         log("Unmounting \(target)...")
         statusMessage = "Unmounting..."
         Task.detached {
@@ -170,13 +220,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Unmount error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Unmount failed"
                 }
             }
         }
     }
 
     public func eject(disk: String) {
+        lastError = nil
         log("Ejecting \(disk)...")
         statusMessage = "Ejecting..."
         Task.detached {
@@ -199,13 +251,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Eject error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Eject failed"
                 }
             }
         }
     }
 
     public func checkReadOnly(target: String) {
+        lastError = nil
         log("Checking (read-only) \(target)...")
         statusMessage = "Checking..."
         Task.detached {
@@ -230,13 +284,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Check error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Check failed"
                 }
             }
         }
     }
 
     public func repair(target: String) {
+        lastError = nil
         log("Checking and repairing \(target)...")
         statusMessage = "Repairing..."
         Task.detached {
@@ -271,13 +327,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Repair error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Repair failed"
                 }
             }
         }
     }
 
     public func format(target: String, type: FileSystemKind, label: String) {
+        lastError = nil
         log("Formatting \(target) as \(type.displayName)...")
         statusMessage = "Formatting..."
         Task.detached {
@@ -310,13 +368,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Format error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Format failed"
                 }
             }
         }
     }
 
     public func unlockLUKS(target: String, passphrase: String, readOnly: Bool = false) {
+        lastError = nil
         log("Unlocking LUKS container \(target)...")
         statusMessage = "Unlocking LUKS..."
         Task.detached {
@@ -336,13 +396,15 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("LUKS unlock failed: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "LUKS unlock failed"
                 }
             }
         }
     }
 
     public func activateLVM2(target: String, readOnly: Bool = false) {
+        lastError = nil
         log("Activating LVM2 volume group on \(target)...")
         statusMessage = "Activating LVM2..."
         Task.detached {
@@ -360,42 +422,77 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("LVM2 activation failed: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "LVM2 activation failed"
                 }
             }
         }
     }
 
     public func assembleRAID(target: String) {
-        // Auto-collect all visible Linux RAID partitions on external disks that share the same array UUID
-        var members = [target]
-        if let seedInfo = try? ContainerManager.shared.inspectRAIDMember(target: target), !seedInfo.setUUID.isEmpty {
-            for disk in disks {
-                for vol in disk.volumes where vol.fileSystem.kind == .linuxRaid {
-                    let cand = "/dev/\(vol.bsdName)"
-                    if cand != target,
-                       let candInfo = try? ContainerManager.shared.inspectRAIDMember(target: cand),
-                       candInfo.setUUID == seedInfo.setUUID {
-                        members.append(cand)
-                    }
-                }
-            }
-        }
-        log("Assembling Linux mdadm RAID array across \(members.count) member(s)...")
+        lastError = nil
+        let currentDisks = self.disks
+        log("Inspecting and assembling Linux mdadm RAID array for \(target)...")
         statusMessage = "Assembling RAID..."
         Task.detached {
             do {
+                // Auto-collect all visible Linux RAID partitions on external disks that share the same array UUID
+                var members = [target]
+                if let seedInfo = try? ContainerManager.shared.inspectRAIDMember(target: target), !seedInfo.setUUID.isEmpty {
+                    for disk in currentDisks {
+                        for vol in disk.volumes where vol.fileSystem.kind == .linuxRaid {
+                            let cand = "/dev/\(vol.bsdName)"
+                            if cand != target,
+                               let candInfo = try? ContainerManager.shared.inspectRAIDMember(target: cand),
+                               candInfo.setUUID == seedInfo.setUUID {
+                                members.append(cand)
+                            }
+                        }
+                    }
+                }
+                let memberCount = members.count
                 let session = try ContainerManager.shared.assembleRAID(memberPaths: members, mountInnerVolume: true)
                 await MainActor.run {
                     let dest = session.mountedVolumePoint ?? session.virtualBlockPath
-                    self.log("Assembled \(session.containerKind) (\(session.volumeName)) -> \(dest)")
+                    self.log("Assembled \(session.containerKind) (\(session.volumeName)) across \(memberCount) member(s) -> \(dest)")
                     self.statusMessage = "Assembled \(session.containerKind)"
                     self.refresh()
                 }
             } catch {
                 await MainActor.run {
                     self.log("RAID assembly failed: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "RAID assembly failed"
+                }
+            }
+        }
+    }
+
+    public func closeContainer(_ session: UnlockedContainerSession) {
+        lastError = nil
+        log("Closing \(session.containerKind) session \(session.volumeName)...")
+        statusMessage = "Closing \(session.volumeName)..."
+        Task.detached {
+            do {
+                do {
+                    try ContainerManager.shared.closeContainer(targetOrID: session.id)
+                } catch {
+                    if !PrivilegeManager.isRoot {
+                        _ = try Self.runPrivilegedCLI(arguments: ["lock", session.id])
+                    } else {
+                        throw error
+                    }
+                }
+                await MainActor.run {
+                    self.log("Closed \(session.containerKind) session \(session.volumeName)")
+                    self.statusMessage = "Closed \(session.volumeName)"
+                    self.refresh()
+                }
+            } catch {
+                await MainActor.run {
+                    self.log("Close session failed: \(error.localizedDescription)")
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Close session failed"
                 }
             }
         }
@@ -411,6 +508,7 @@ public final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let target = url.path
+        lastError = nil
         log("Mounting backup target \(target)...")
         statusMessage = "Mounting backup..."
         Task.detached {
@@ -426,7 +524,8 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Backup mount failed: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Backup mount failed"
                 }
             }
         }
@@ -437,26 +536,47 @@ public final class AppModel: ObservableObject {
     }
 
     public func openInTestDiskNG(target: String, preferPhotoRec: Bool = false) {
-        do {
-            let handoff = try RecoveryHandoff.prepareHandoff(target: target, preferPhotoRec: preferPhotoRec)
-            log("Prepared recovery diagnostics at \(handoff.reportFileURL.path)")
-            statusMessage = preferPhotoRec ? "Launched PhotoRec-NG" : "Launched TestDisk-NG"
-            let escapedCmd = handoff.shellCommand
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            let scriptSource = "tell application \"Terminal\"\nactivate\ndo script \"\(escapedCmd)\"\nend tell"
-            if let script = NSAppleScript(source: scriptSource) {
-                var err: NSDictionary?
-                script.executeAndReturnError(&err)
+        lastError = nil
+        statusMessage = preferPhotoRec ? "Preparing PhotoRec-NG..." : "Preparing TestDisk-NG..."
+        Task.detached {
+            do {
+                let handoff = try RecoveryHandoff.prepareHandoff(target: target, preferPhotoRec: preferPhotoRec)
+                let escapedCmd = handoff.shellCommand
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                let scriptSource = "tell application \"Terminal\"\nactivate\ndo script \"\(escapedCmd)\"\nend tell"
+                var appleScriptError: String?
+                if let script = NSAppleScript(source: scriptSource) {
+                    var err: NSDictionary?
+                    script.executeAndReturnError(&err)
+                    if let err = err {
+                        appleScriptError = err[NSAppleScript.errorMessage] as? String ?? err.description
+                    }
+                }
+                let scriptError = appleScriptError
+                await MainActor.run {
+                    self.log("Prepared recovery diagnostics at \(handoff.reportFileURL.path)")
+                    if let scriptError {
+                        self.log("Terminal launch warning: \(scriptError)")
+                        self.lastError = "Could not open Terminal automatically: \(scriptError)"
+                        self.statusMessage = "Recovery launch warning"
+                    } else {
+                        self.statusMessage = preferPhotoRec ? "Launched PhotoRec-NG" : "Launched TestDisk-NG"
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.log("Recovery handoff failed: \(error.localizedDescription)")
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Recovery handoff failed"
+                }
             }
-        } catch {
-            log("Recovery handoff failed: \(error.localizedDescription)")
-            statusMessage = "Error: \(error.localizedDescription)"
         }
     }
 
     public func toggleDaemonInstall() {
         let shouldUninstall = daemonLoaded
+        lastError = nil
         statusMessage = shouldUninstall ? "Uninstalling daemon..." : "Installing daemon..."
         Task.detached {
             do {
@@ -476,7 +596,8 @@ public final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.log("Daemon update error: \(error.localizedDescription)")
-                    self.statusMessage = "Error: \(error.localizedDescription)"
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Daemon update failed"
                 }
             }
         }
