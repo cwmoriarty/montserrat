@@ -215,13 +215,11 @@ public final class MountManager: @unchecked Sendable {
             }
         }
 
-        // Check if already mounted by Montserrat
+        // Check if any member device is already mounted by Montserrat
         let cleanTargetBsd = DiskProbe.cleanBSDName(targetPath)
         let existingMounts = activeMounts()
-        if let already = existingMounts.first(where: {
-            $0.source == targetPath ||
-            ($0.bsdName != nil && $0.bsdName == cleanTargetBsd) ||
-            DiskProbe.cleanBSDName($0.source) == cleanTargetBsd
+        if let already = existingMounts.first(where: { rec in
+            targetDevices.contains { rec.matchesDevice($0) }
         }) {
             return already
         }
@@ -512,11 +510,30 @@ public final class MountManager: @unchecked Sendable {
             suppressSpotlightIndexing(at: resolvedMountURL)
         }
 
-        // 9. Record Mount
+        // 9. Record Mount (including all multi-vdev member devices & parent whole disks)
+        let memberBSDs = targetDevices
+            .filter { DiskProbe.isDevicePath($0) }
+            .map { DiskProbe.cleanBSDName($0) }
+        var memberWholeDisks: [String] = []
+        var seenWholeDisks = Set<String>()
+        for bsd in memberBSDs {
+            let whole = DiskProbe.extractWholeDiskBSDName(bsd)
+            if seenWholeDisks.insert(whole).inserted {
+                memberWholeDisks.append(whole)
+            }
+        }
+        let primaryBSD = volInfo?.bsdName ?? (isBlockDevice ? cleanTargetBsd : nil)
+        let primaryWhole = volInfo?.wholeDiskBSDName ?? (isBlockDevice ? DiskProbe.extractWholeDiskBSDName(cleanTargetBsd) : nil)
+        if let primaryWhole, seenWholeDisks.insert(primaryWhole).inserted {
+            memberWholeDisks.insert(primaryWhole, at: 0)
+        }
+
         let record = MountRecord(
             source: sourceDescriptor,
-            bsdName: volInfo?.bsdName ?? (isBlockDevice ? cleanTargetBsd : nil),
-            wholeDiskBSDName: volInfo?.wholeDiskBSDName ?? (isBlockDevice ? DiskProbe.extractWholeDiskBSDName(cleanTargetBsd) : nil),
+            bsdName: primaryBSD,
+            wholeDiskBSDName: primaryWhole,
+            memberBSDNames: memberBSDs.isEmpty ? nil : memberBSDs,
+            memberWholeDiskBSDNames: memberWholeDisks.isEmpty ? nil : memberWholeDisks,
             mountPoint: resolvedMountPath,
             fileSystem: fsKind,
             engine: engineName,
@@ -564,6 +581,7 @@ public final class MountManager: @unchecked Sendable {
         let mountRes = try? CommandRunner.run("/sbin/mount", arguments: ["-F", "-t", fstype, "-o", modeOpt, devNode, resolvedMountPath])
 
         if mountRes?.isSuccess == true && MountTable.isMountPoint(resolvedMountPath) {
+            SyncManager.shared.start()
             if suppressSpotlight && !effectiveReadOnly {
                 suppressSpotlightIndexing(at: resolvedMountURL)
             }
@@ -603,10 +621,9 @@ public final class MountManager: @unchecked Sendable {
         let matchingRecord = active.first {
             MountTable.canonicalPath($0.mountPoint) == canonicalTarget ||
             $0.mountPoint == target ||
-            $0.source == target ||
-            $0.bsdName == target ||
-            $0.bsdName == cleanBsd ||
-            $0.id == target
+            $0.id == target ||
+            $0.matchesDevice(target) ||
+            $0.matchesDevice(cleanBsd)
         }
 
         let mountPoint = matchingRecord?.mountPoint ?? canonicalTarget
@@ -660,7 +677,7 @@ public final class MountManager: @unchecked Sendable {
         let cleanBsd = DiskProbe.cleanBSDName(target)
         let wholeDiskBsd = DiskProbe.inspectDisk(bsdName: cleanBsd)?.bsdName ?? DiskProbe.extractWholeDiskBSDName(cleanBsd)
 
-        for rec in activeMounts() where rec.wholeDiskBSDName == wholeDiskBsd || rec.bsdName == cleanBsd {
+        for rec in activeMounts() where rec.matchesDiskOrMember(bsdName: wholeDiskBsd) || rec.matchesDiskOrMember(bsdName: cleanBsd) {
             try? unmount(target: rec.mountPoint)
         }
 
@@ -675,9 +692,7 @@ public final class MountManager: @unchecked Sendable {
         let cleanBsd = DiskProbe.cleanBSDName(bsdName)
         let records = ownRecordedMounts()
         let affected = records.filter { rec in
-            rec.bsdName == cleanBsd ||
-            rec.wholeDiskBSDName == cleanBsd ||
-            DiskProbe.cleanBSDName(rec.source) == cleanBsd
+            rec.matchesDiskOrMember(bsdName: cleanBsd)
         }
 
         for rec in affected {
@@ -748,13 +763,10 @@ public final class MountManager: @unchecked Sendable {
 
     /// Checks whether a target device or path currently has an active Montserrat mount.
     public func isTargetMounted(_ target: String) -> Bool {
-        let cleanBsd = DiskProbe.cleanBSDName(target)
         let stdPath = MountTable.canonicalPath(target)
         for rec in activeMounts() {
-            if rec.source == target ||
-               MountTable.canonicalPath(rec.mountPoint) == stdPath ||
-               rec.bsdName == cleanBsd ||
-               DiskProbe.cleanBSDName(rec.source) == cleanBsd {
+            if MountTable.canonicalPath(rec.mountPoint) == stdPath ||
+               rec.matchesDevice(target) {
                 return true
             }
         }

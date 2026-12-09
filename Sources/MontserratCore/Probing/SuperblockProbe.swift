@@ -30,6 +30,7 @@ public protocol SuperblockReadable {
 
 public struct DeviceReader: SuperblockReadable {
     private let fd: Int32
+    private let alignment: Int
 
     public init?(path: String) {
         var openFd = Darwin.open(path, O_RDONLY)
@@ -48,19 +49,85 @@ public struct DeviceReader: SuperblockReadable {
             return nil
         }
         self.fd = openFd
+
+        var detectedAlign = 1
+        var st = stat()
+        if fstat(openFd, &st) == 0 {
+            let ftype = st.st_mode & S_IFMT
+            if ftype == S_IFCHR || ftype == S_IFBLK {
+                // DKIOCGETBLOCKSIZE (0x40046418) and DKIOCGETPHYSICALBLOCKSIZE (0x4004644d)
+                var blkSize: UInt32 = 0
+                var physBlkSize: UInt32 = 0
+                let dkGetBlockSize: UInt = 0x4004_6418
+                let dkGetPhysBlockSize: UInt = 0x4004_644D
+                _ = ioctl(openFd, dkGetBlockSize, &blkSize)
+                _ = ioctl(openFd, dkGetPhysBlockSize, &physBlkSize)
+                let chosen = max(Int(physBlkSize), Int(blkSize), 512)
+                detectedAlign = (chosen > 0 && (chosen & (chosen - 1)) == 0) ? chosen : 4096
+            }
+        }
+        self.alignment = detectedAlign
     }
 
     public func close() {
         Darwin.close(fd)
     }
 
+    private func preadAll(offset: UInt64, buffer: UnsafeMutableRawPointer, length: Int) -> Int {
+        var done = 0
+        while done < length {
+            let r = Darwin.pread(fd, buffer.advanced(by: done), length - done, off_t(offset) + off_t(done))
+            if r < 0 {
+                if errno == EINTR { continue }
+                return -1
+            }
+            if r == 0 { break }
+            done += r
+        }
+        return done
+    }
+
     public func readBytes(offset: UInt64, length: Int) -> Data? {
-        var buffer = [UInt8](repeating: 0, count: length)
-        let bytesRead = Darwin.pread(fd, &buffer, length, off_t(offset))
-        if bytesRead <= 0 {
+        guard length >= 0 else { return nil }
+        if length == 0 { return Data() }
+        guard offset <= UInt64(Int.max), UInt64(length) <= UInt64(Int.max) - offset else { return nil }
+
+        let uAlign = UInt64(max(alignment, 1))
+        if alignment <= 1 || ((offset % uAlign) == 0 && (length % alignment) == 0) {
+            var buffer = [UInt8](repeating: 0, count: length)
+            let got = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return preadAll(offset: offset, buffer: base, length: length)
+            }
+            if got > 0 {
+                return Data(buffer.prefix(got))
+            }
+            // Fall through to 4096-byte aligned bounce buffer if raw device rejected alignment (EINVAL).
+            if got == 0 || errno != EINVAL {
+                return nil
+            }
+        }
+
+        let effectiveAlign = max(alignment, 4096)
+        let effU = UInt64(effectiveAlign)
+        let alignedStart = (offset / effU) * effU
+        let end = offset + UInt64(length)
+        let alignedEnd = ((end + effU - 1) / effU) * effU
+        guard alignedEnd >= alignedStart,
+              alignedEnd <= UInt64(Int.max),
+              (alignedEnd - alignedStart) <= UInt64(Int.max) else {
             return nil
         }
-        return Data(buffer.prefix(bytesRead))
+        let alignedLength = Int(alignedEnd - alignedStart)
+        var bounce = [UInt8](repeating: 0, count: alignedLength)
+        let got = bounce.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return preadAll(offset: alignedStart, buffer: base, length: alignedLength)
+        }
+        let innerOff = Int(offset - alignedStart)
+        guard got > innerOff else { return nil }
+        let available = min(length, got - innerOff)
+        return Data(bounce[innerOff..<(innerOff + available)])
     }
 }
 

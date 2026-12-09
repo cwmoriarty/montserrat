@@ -120,6 +120,7 @@ int cowfs_luks_unlock(
     cowfs_luks_t **out_ctx
 );
 void cowfs_luks_close(cowfs_luks_t *ctx);
+int cowfs_luks_sync(cowfs_luks_t *ctx);
 uint64_t cowfs_luks_size(const cowfs_luks_t *ctx);
 int cowfs_luks_pread(cowfs_luks_t *ctx, uint64_t offset, size_t length, void *buffer);
 int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const void *buffer);
@@ -172,6 +173,7 @@ int cowfs_lvm_open_lv(
     cowfs_lvm_lv_ctx_t **out_lv
 );
 void cowfs_lvm_close_lv(cowfs_lvm_lv_ctx_t *lv);
+int cowfs_lvm_lv_sync(cowfs_lvm_lv_ctx_t *lv);
 uint64_t cowfs_lvm_lv_size(const cowfs_lvm_lv_ctx_t *lv);
 const char *cowfs_lvm_lv_name(const cowfs_lvm_lv_ctx_t *lv);
 int cowfs_lvm_lv_pread(cowfs_lvm_lv_ctx_t *lv, uint64_t offset, size_t length, void *buffer);

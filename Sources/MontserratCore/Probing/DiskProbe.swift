@@ -97,18 +97,37 @@ public enum DiskProbe {
 
     /// Lists all disks currently connected to the system
     public static func listDisks(includeInternal: Bool = false) -> [DiskInfo] {
-        guard let listOutput = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["list", "-plist"]),
+        let listArgs = includeInternal ? ["list", "-plist"] : ["list", "-plist", "external"]
+        guard let listOutput = try? CommandRunner.run("/usr/sbin/diskutil", arguments: listArgs),
+              listOutput.isSuccess,
               let listData = listOutput.stdout.data(using: .utf8),
               let plist = try? PropertyListSerialization.propertyList(from: listData, format: nil) as? [String: Any],
               let allDisks = plist["AllDisksAndPartitions"] as? [[String: Any]] else {
             return []
         }
 
+        let activeRecords = MountManager.shared.allRecordedMounts()
+        let activeSysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+
         var results: [DiskInfo] = []
 
         for diskDict in allDisks {
             guard let bsdName = diskDict["DeviceIdentifier"] as? String else { continue }
-            guard let diskInfo = inspectDisk(bsdName: bsdName) else { continue }
+            var prefetchedPartitions: [String] = []
+            if let parts = diskDict["Partitions"] as? [[String: Any]] {
+                for p in parts {
+                    if let pId = p["DeviceIdentifier"] as? String {
+                        prefetchedPartitions.append(pId)
+                    }
+                }
+            }
+            guard let diskInfo = inspectDisk(
+                bsdName: bsdName,
+                includeVolumes: true,
+                prefetchedPartitionIDs: prefetchedPartitions,
+                activeRecords: activeRecords,
+                activeSysMounts: activeSysMounts
+            ) else { continue }
 
             if !includeInternal && diskInfo.isInternal {
                 continue
@@ -120,7 +139,23 @@ public enum DiskProbe {
     }
 
     /// Inspects a specific disk or partition BSD name (e.g. "disk4" or "disk4s2")
-    public static func inspectDisk(bsdName: String) -> DiskInfo? {
+    public static func inspectDisk(bsdName: String, includeVolumes: Bool = true) -> DiskInfo? {
+        return inspectDisk(
+            bsdName: bsdName,
+            includeVolumes: includeVolumes,
+            prefetchedPartitionIDs: nil,
+            activeRecords: nil,
+            activeSysMounts: nil
+        )
+    }
+
+    private static func inspectDisk(
+        bsdName: String,
+        includeVolumes: Bool,
+        prefetchedPartitionIDs: [String]?,
+        activeRecords: [MountRecord]?,
+        activeSysMounts: Set<String>?
+    ) -> DiskInfo? {
         let cleanBsd = cleanBSDName(bsdName)
         guard !cleanBsd.isEmpty,
               let infoResult = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["info", "-plist", cleanBsd]),
@@ -147,41 +182,66 @@ public enum DiskProbe {
 
         var volumes: [VolumeInfo] = []
 
-        if isWholeDisk {
-            var partitionIds: [String] = []
-            if let listOutput = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["list", "-plist", cleanBsd]),
-               listOutput.isSuccess,
-               let listData = listOutput.stdout.data(using: .utf8),
-               let listPlist = try? PropertyListSerialization.propertyList(from: listData, format: nil) as? [String: Any],
-               let allDisks = listPlist["AllDisksAndPartitions"] as? [[String: Any]] {
-                for d in allDisks {
-                    if let parts = d["Partitions"] as? [[String: Any]] {
-                        for p in parts {
-                            if let pId = p["DeviceIdentifier"] as? String {
-                                partitionIds.append(pId)
+        if includeVolumes {
+            let recordsSnapshot = activeRecords ?? MountManager.shared.allRecordedMounts()
+            let sysMountsSnapshot = activeSysMounts ?? Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+
+            if isWholeDisk {
+                var partitionIds: [String]
+                if let prefetched = prefetchedPartitionIDs {
+                    partitionIds = prefetched
+                } else {
+                    partitionIds = []
+                    if let listOutput = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["list", "-plist", cleanBsd]),
+                       listOutput.isSuccess,
+                       let listData = listOutput.stdout.data(using: .utf8),
+                       let listPlist = try? PropertyListSerialization.propertyList(from: listData, format: nil) as? [String: Any],
+                       let allDisks = listPlist["AllDisksAndPartitions"] as? [[String: Any]] {
+                        for d in allDisks {
+                            if let parts = d["Partitions"] as? [[String: Any]] {
+                                for p in parts {
+                                    if let pId = p["DeviceIdentifier"] as? String {
+                                        partitionIds.append(pId)
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if !partitionIds.isEmpty {
-                for pBsd in partitionIds {
-                    if let vol = inspectVolume(bsdName: pBsd, parentDisk: wholeDiskBsd) {
-                        volumes.append(vol)
+                if !partitionIds.isEmpty {
+                    for pBsd in partitionIds {
+                        if let vol = inspectVolume(
+                            bsdName: pBsd,
+                            parentDisk: wholeDiskBsd,
+                            activeRecords: recordsSnapshot,
+                            activeSysMounts: sysMountsSnapshot
+                        ) {
+                            volumes.append(vol)
+                        }
+                    }
+                } else {
+                    let isPartitionScheme = content.lowercased().contains("partition_scheme")
+                    if !isPartitionScheme {
+                        if let vol = inspectVolume(
+                            bsdName: cleanBsd,
+                            parentDisk: wholeDiskBsd,
+                            activeRecords: recordsSnapshot,
+                            activeSysMounts: sysMountsSnapshot
+                        ) {
+                            volumes.append(vol)
+                        }
                     }
                 }
             } else {
-                let isPartitionScheme = content.lowercased().contains("partition_scheme")
-                if !isPartitionScheme {
-                    if let vol = inspectVolume(bsdName: cleanBsd, parentDisk: wholeDiskBsd) {
-                        volumes.append(vol)
-                    }
+                if let vol = inspectVolume(
+                    bsdName: cleanBsd,
+                    parentDisk: wholeDiskBsd,
+                    activeRecords: recordsSnapshot,
+                    activeSysMounts: sysMountsSnapshot
+                ) {
+                    volumes.append(vol)
                 }
-            }
-        } else {
-            if let vol = inspectVolume(bsdName: cleanBsd, parentDisk: wholeDiskBsd) {
-                volumes.append(vol)
             }
         }
 
@@ -201,6 +261,20 @@ public enum DiskProbe {
 
     /// Inspects a specific volume / partition
     public static func inspectVolume(bsdName: String, parentDisk: String? = nil) -> VolumeInfo? {
+        return inspectVolume(
+            bsdName: bsdName,
+            parentDisk: parentDisk,
+            activeRecords: nil,
+            activeSysMounts: nil
+        )
+    }
+
+    private static func inspectVolume(
+        bsdName: String,
+        parentDisk: String?,
+        activeRecords: [MountRecord]?,
+        activeSysMounts: Set<String>?
+    ) -> VolumeInfo? {
         let cleanBsd = cleanBSDName(bsdName)
         guard !cleanBsd.isEmpty,
               let infoResult = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["info", "-plist", cleanBsd]),
@@ -272,13 +346,12 @@ public enum DiskProbe {
             isVerified: isVerified
         )
 
-        let activeRecords = MountManager.shared.allRecordedMounts()
-        let activeSysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
-        let montMount = activeRecords.first(where: { rec in
-            let matchesBsd = (rec.bsdName == cleanBsd) ||
-                             (DiskProbe.cleanBSDName(rec.source) == cleanBsd)
+        let recordsSnapshot = activeRecords ?? MountManager.shared.allRecordedMounts()
+        let sysMountsSnapshot = activeSysMounts ?? Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+        let montMount = recordsSnapshot.first(where: { rec in
+            let matchesBsd = rec.matchesDevice(cleanBsd)
             let stdMount = MountTable.canonicalPath(rec.mountPoint)
-            return matchesBsd && activeSysMounts.contains(stdMount)
+            return matchesBsd && sysMountsSnapshot.contains(stdMount)
         })?.mountPoint
 
         return VolumeInfo(

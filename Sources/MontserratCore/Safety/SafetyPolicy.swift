@@ -58,7 +58,7 @@ public enum SafetyPolicy {
         let vol = DiskProbe.inspectVolume(bsdName: cleanBsd)
         let resolvedWholeBsd = vol?.wholeDiskBSDName ?? wholeBsd
 
-        guard let disk = DiskProbe.inspectDisk(bsdName: resolvedWholeBsd) else {
+        guard let disk = DiskProbe.inspectDisk(bsdName: resolvedWholeBsd, includeVolumes: false) else {
             if isReservedInternalDiskName(wholeBsd) {
                 throw MontserratError.internalDiskProtected("\(canonical) is a reserved internal system disk.")
             }
@@ -82,7 +82,7 @@ public enum SafetyPolicy {
         let canonical = DiskProbe.normalizeTargetPath(devicePath)
         let cleanBsd = DiskProbe.cleanBSDName(canonical)
         let wholeBsd = DiskProbe.extractWholeDiskBSDName(cleanBsd)
-        if let disk = DiskProbe.inspectDisk(bsdName: wholeBsd) {
+        if let disk = DiskProbe.inspectDisk(bsdName: wholeBsd, includeVolumes: false) {
             return disk.isInternal || disk.isProtected
         }
         // Fail closed: if diskutil cannot inspect the device, treat as protected/internal

@@ -15,24 +15,29 @@
 
 static int fd_pread_aligned(int fd, uint32_t align, uint64_t off, size_t len, void *buf) {
     if (len == 0) return 0;
+    if (off > UINT64_MAX - (uint64_t)len) return -EINVAL;
     if (align <= 1U || ((off % align) == 0 && (len % align) == 0)) {
         uint8_t *dst = (uint8_t *)buf;
         size_t done = 0;
         while (done < len) {
             ssize_t r = pread(fd, dst + done, len - done, (off_t)(off + done));
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return -EIO;
             done += (size_t)r;
         }
         return 0;
     }
     uint64_t a_start = (off / align) * align;
-    uint64_t a_end = ((off + len + align - 1ULL) / align) * align;
+    uint64_t end = off + (uint64_t)len;
+    if (end > UINT64_MAX - (uint64_t)align) return -EINVAL;
+    uint64_t a_end = ((end + align - 1ULL) / align) * align;
     size_t a_len = (size_t)(a_end - a_start);
     uint8_t *tmp = (uint8_t *)malloc(a_len);
     if (!tmp) return -ENOMEM;
     size_t done = 0;
     while (done < a_len) {
         ssize_t r = pread(fd, tmp + done, a_len - done, (off_t)(a_start + done));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { free(tmp); return -EIO; }
         done += (size_t)r;
     }
@@ -43,18 +48,22 @@ static int fd_pread_aligned(int fd, uint32_t align, uint64_t off, size_t len, vo
 
 static int fd_pwrite_aligned(int fd, uint32_t align, uint64_t off, size_t len, const void *buf) {
     if (len == 0) return 0;
+    if (off > UINT64_MAX - (uint64_t)len) return -EINVAL;
     if (align <= 1U || ((off % align) == 0 && (len % align) == 0)) {
         const uint8_t *src = (const uint8_t *)buf;
         size_t done = 0;
         while (done < len) {
             ssize_t w = pwrite(fd, src + done, len - done, (off_t)(off + done));
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) return -EIO;
             done += (size_t)w;
         }
         return 0;
     }
     uint64_t a_start = (off / align) * align;
-    uint64_t a_end = ((off + len + align - 1ULL) / align) * align;
+    uint64_t end = off + (uint64_t)len;
+    if (end > UINT64_MAX - (uint64_t)align) return -EINVAL;
+    uint64_t a_end = ((end + align - 1ULL) / align) * align;
     size_t a_len = (size_t)(a_end - a_start);
     uint8_t *tmp = (uint8_t *)malloc(a_len);
     if (!tmp) return -ENOMEM;
@@ -66,6 +75,7 @@ static int fd_pwrite_aligned(int fd, uint32_t align, uint64_t off, size_t len, c
     size_t done = 0;
     while (done < a_len) {
         ssize_t w = pwrite(fd, tmp + done, a_len - done, (off_t)(a_start + done));
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) { free(tmp); return -EIO; }
         done += (size_t)w;
     }
@@ -246,14 +256,13 @@ static int read_pv_header_and_mda(
         if (d_off == 0 && d_sz == 0) break;
         if (first_da) { slot->pe_start = d_off; first_da = 0; }
     }
-    while (pos + 16U <= 512U) {
+    if (pos + 16U <= 512U) {
         uint64_t mo = cfs_le64(sec + pos);
         uint64_t ms = cfs_le64(sec + pos + 8);
-        pos += 16U;
-        if (mo == 0 && ms == 0) break;
-        mda_off = mo;
-        mda_sz = ms;
-        break;
+        if (mo != 0 || ms != 0) {
+            mda_off = mo;
+            mda_sz = ms;
+        }
     }
 
     if (!out_meta || *out_meta != NULL) return 0;
@@ -274,11 +283,19 @@ static int read_pv_header_and_mda(
     char *meta = (char *)calloc(1, (size_t)rloc_sz + 1U);
     if (!meta) return -ENOMEM;
     int rc = 0;
-    if (mda_sz > 512ULL && rloc_off + rloc_sz > mda_sz) {
-        size_t first = (size_t)(mda_sz - rloc_off);
-        rc = fd_pread_aligned(slot->fd, slot->align, mda_off + rloc_off, first, meta);
-        if (rc == 0) {
-            rc = fd_pread_aligned(slot->fd, slot->align, mda_off + 512ULL, (size_t)rloc_sz - first, meta + first);
+    if (mda_sz > 512ULL) {
+        if (rloc_off >= mda_sz || rloc_sz > mda_sz - 512ULL) {
+            free(meta);
+            return -EINVAL;
+        }
+        if (rloc_sz > mda_sz - rloc_off) {
+            size_t first = (size_t)(mda_sz - rloc_off);
+            rc = fd_pread_aligned(slot->fd, slot->align, mda_off + rloc_off, first, meta);
+            if (rc == 0) {
+                rc = fd_pread_aligned(slot->fd, slot->align, mda_off + 512ULL, (size_t)rloc_sz - first, meta + first);
+            }
+        } else {
+            rc = fd_pread_aligned(slot->fd, slot->align, mda_off + rloc_off, (size_t)rloc_sz, meta);
         }
     } else {
         rc = fd_pread_aligned(slot->fd, slot->align, mda_off + rloc_off, (size_t)rloc_sz, meta);
@@ -479,10 +496,29 @@ fail:
 void cowfs_lvm_close_lv(cowfs_lvm_lv_ctx_t *lv) {
     if (!lv) return;
     for (size_t i = 0; i < lv->pv_count; i++) {
-        if (lv->pvs[i].fd >= 0) close(lv->pvs[i].fd);
+        if (lv->pvs[i].fd >= 0) {
+            if (!lv->read_only) (void)fsync(lv->pvs[i].fd);
+            close(lv->pvs[i].fd);
+        }
     }
     pthread_mutex_destroy(&lv->lock);
     free(lv);
+}
+
+int cowfs_lvm_lv_sync(cowfs_lvm_lv_ctx_t *lv) {
+    if (!lv) return -EINVAL;
+    if (lv->read_only) return 0;
+    pthread_mutex_lock(&lv->lock);
+    int first_err = 0;
+    for (size_t i = 0; i < lv->pv_count; i++) {
+        if (lv->pvs[i].fd >= 0) {
+            if (fsync(lv->pvs[i].fd) != 0 && first_err == 0) {
+                first_err = -errno;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lv->lock);
+    return first_err;
 }
 
 uint64_t cowfs_lvm_lv_size(const cowfs_lvm_lv_ctx_t *lv) {
@@ -497,7 +533,7 @@ static int lvm_lv_io(cowfs_lvm_lv_ctx_t *lv, int is_write, uint64_t offset, size
     if (!lv || (!buffer && length > 0)) return -EINVAL;
     if (is_write && lv->read_only) return -EROFS;
     if (length == 0) return 0;
-    if (offset + length > lv->total_bytes) return is_write ? -ENOSPC : -EIO;
+    if (offset > lv->total_bytes || (uint64_t)length > lv->total_bytes - offset) return is_write ? -ENOSPC : -EIO;
 
     pthread_mutex_lock(&lv->lock);
     uint8_t *ptr = (uint8_t *)buffer;
@@ -857,7 +893,7 @@ static void raid5_map_stripe(
 int cowfs_mdraid_pread(cowfs_mdraid_t *raid, uint64_t offset, size_t length, void *buffer) {
     if (!raid || (!buffer && length > 0)) return -EINVAL;
     if (length == 0) return 0;
-    if (offset + length > raid->array_bytes) return -EIO;
+    if (offset > raid->array_bytes || (uint64_t)length > raid->array_bytes - offset) return -EIO;
 
     pthread_mutex_lock(&raid->lock);
     uint8_t *dst = (uint8_t *)buffer;
@@ -922,6 +958,7 @@ int cowfs_mdraid_pread(cowfs_mdraid_t *raid, uint64_t offset, size_t length, voi
                 );
                 if (rc != 0) break;
             } else {
+                if (!xor_tmp) { rc = -EIO; break; }
                 /* Reconstruct missing data chunk by XORing all remaining N-1 disks (siblings + parity) */
                 memset(dst + done, 0, step);
                 for (uint32_t m = 0; m < raid->raid_disks; m++) {

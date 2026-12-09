@@ -537,7 +537,7 @@ struct VolumeRow: View {
                 Menu {
                     if model.canMountHFSPlusReadWrite(target: "/dev/\(vol.bsdName)") {
                         Button("Mount Read-Write") {
-                            model.mount(target: "/dev/\(vol.bsdName)", readOnly: false)
+                            model.mount(target: "/dev/\(vol.bsdName)", readOnly: false, enableHFSPlusReadWrite: true)
                         }
                         Divider()
                     }
@@ -837,13 +837,16 @@ struct MountZFSPoolSheet: View {
         let sizeText: String
     }
 
-    private var candidates: [CandidatePartition] {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
 
+    private var candidates: [CandidatePartition] {
         var items: [CandidatePartition] = []
         for disk in disks {
-            for vol in disk.volumes {
+            for vol in disk.volumes where !vol.isMounted {
                 let devPath = "/dev/\(vol.bsdName)"
                 items.append(
                     CandidatePartition(
@@ -854,7 +857,7 @@ struct MountZFSPoolSheet: View {
                         label: vol.fileSystem.label,
                         fsName: vol.fileSystem.kind.displayName.uppercased(),
                         isZFS: vol.fileSystem.kind == .zfs,
-                        sizeText: formatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max))))
+                        sizeText: Self.byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max))))
                     )
                 )
             }

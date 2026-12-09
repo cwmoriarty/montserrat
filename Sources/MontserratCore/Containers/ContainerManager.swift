@@ -131,17 +131,33 @@ public final class ContainerManager: @unchecked Sendable {
     public static let shared = ContainerManager()
 
     private let stateDir: URL
+    private let additionalReadOnlyStateDirs: [URL]
     private let lock = NSLock()
 
-    public init(stateDir: URL? = nil) {
+    public init(stateDir: URL? = nil, additionalReadOnlyStateDirs: [URL]? = nil) {
         if let stateDir {
             self.stateDir = stateDir
+            self.additionalReadOnlyStateDirs = additionalReadOnlyStateDirs ?? []
+            try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         } else if PrivilegeManager.isRoot {
-            self.stateDir = MountManager.systemStateDir
+            let preferred = MountManager.systemStateDir
+            if (try? FileManager.default.createDirectory(at: preferred, withIntermediateDirectories: true)) != nil {
+                #if canImport(Darwin)
+                Darwin.chmod(preferred.path, 0o755)
+                #endif
+                self.stateDir = preferred
+            } else {
+                let fallback = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".montserrat", isDirectory: true)
+                try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+                self.stateDir = fallback
+            }
+            self.additionalReadOnlyStateDirs = additionalReadOnlyStateDirs ?? []
         } else {
-            self.stateDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".montserrat", isDirectory: true)
+            let userDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".montserrat", isDirectory: true)
+            try? FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+            self.stateDir = userDir
+            self.additionalReadOnlyStateDirs = additionalReadOnlyStateDirs ?? [MountManager.systemStateDir]
         }
-        try? FileManager.default.createDirectory(at: self.stateDir, withIntermediateDirectories: true)
     }
 
     private var sessionsFileURL: URL {
@@ -206,6 +222,17 @@ public final class ContainerManager: @unchecked Sendable {
 
     /// Unlocks a LUKS1/LUKS2 container in-process to verify the passphrase and inspect the inner superblock.
     public func probeUnlockedLUKSPayload(target: String, passphrase: String) throws -> ProbeResult? {
+        #if canImport(Darwin)
+        if Darwin.access(target, R_OK) != 0 {
+            let err = errno
+            if err == EACCES || err == EPERM {
+                throw MontserratError.mountFailed(
+                    target,
+                    details: "Permission denied reading \(target). Administrator privileges are required."
+                )
+            }
+        }
+        #endif
         var ctx: OpaquePointer?
         let rc = target.withCString { cTarget in
             passphrase.withCString { cPass in
@@ -710,15 +737,34 @@ public final class ContainerManager: @unchecked Sendable {
     }
 
     // MARK: - Lock / Deactivate Sessions
-    public func activeSessions() -> [UnlockedContainerSession] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: sessionsFileURL),
+    private func decodeSessions(at fileURL: URL) -> [UnlockedContainerSession] {
+        guard let data = try? Data(contentsOf: fileURL),
               let list = try? JSONDecoder().decode([UnlockedContainerSession].self, from: data) else {
             return []
         }
+        return list
+    }
+
+    public func activeSessions() -> [UnlockedContainerSession] {
+        lock.lock()
+        var combined = decodeSessions(at: sessionsFileURL)
+        var seenIDs = Set(combined.map { $0.id })
+        var seenMounts = Set(combined.map { MountTable.canonicalPath($0.mapperMountPoint) })
+        for dir in additionalReadOnlyStateDirs {
+            let fileURL = dir.appendingPathComponent("containers.json")
+            for session in decodeSessions(at: fileURL) {
+                let canonMount = MountTable.canonicalPath(session.mapperMountPoint)
+                if !seenIDs.contains(session.id) && !seenMounts.contains(canonMount) {
+                    combined.append(session)
+                    seenIDs.insert(session.id)
+                    seenMounts.insert(canonMount)
+                }
+            }
+        }
+        lock.unlock()
+
         let sysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
-        return list.filter { sysMounts.contains(MountTable.canonicalPath($0.mapperMountPoint)) }
+        return combined.filter { sysMounts.contains(MountTable.canonicalPath($0.mapperMountPoint)) }
     }
 
     public func closeContainer(targetOrID: String) throws {
@@ -763,22 +809,30 @@ public final class ContainerManager: @unchecked Sendable {
         }
     }
 
+    private func writeSessions(_ list: [UnlockedContainerSession]) {
+        try? JSONEncoder().encode(list).write(to: sessionsFileURL, options: .atomic)
+        #if canImport(Darwin)
+        if PrivilegeManager.isRoot {
+            Darwin.chmod(sessionsFileURL.path, 0o644)
+        }
+        #endif
+    }
+
     private func saveSession(_ session: UnlockedContainerSession) {
         lock.lock()
         defer { lock.unlock() }
-        var list = (try? JSONDecoder().decode([UnlockedContainerSession].self, from: Data(contentsOf: sessionsFileURL))) ?? []
+        var list = decodeSessions(at: sessionsFileURL)
         list.removeAll { $0.id == session.id }
         list.append(session)
-        try? JSONEncoder().encode(list).write(to: sessionsFileURL, options: .atomic)
+        writeSessions(list)
     }
 
     private func removeSession(id: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard var list = try? JSONDecoder().decode([UnlockedContainerSession].self, from: Data(contentsOf: sessionsFileURL)) else {
-            return
-        }
+        var list = decodeSessions(at: sessionsFileURL)
+        guard !list.isEmpty else { return }
         list.removeAll { $0.id == id }
-        try? JSONEncoder().encode(list).write(to: sessionsFileURL, options: .atomic)
+        writeSessions(list)
     }
 }

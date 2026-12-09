@@ -25,13 +25,17 @@ public final class AppModel: ObservableObject {
     private let watcher = DiskWatcher()
     private let mountManager = MountManager.shared
     private var refreshGeneration: UInt64 = 0
+    private var pendingRefreshCompletions: [@MainActor () -> Void] = []
+    private var watcherDebounceTask: Task<Void, Never>?
+    private var pendingAppearedBSDNames: [String] = []
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.1"
     }
 
     public init() {
         NotificationManager.shared.requestAuthorization()
+        SyncManager.shared.start()
         refresh()
         startWatcher()
     }
@@ -45,6 +49,9 @@ public final class AppModel: ObservableObject {
     }
 
     public func refresh(onComplete: (@MainActor () -> Void)? = nil) {
+        if let onComplete {
+            pendingRefreshCompletions.append(onComplete)
+        }
         refreshGeneration &+= 1
         let generation = refreshGeneration
         isRefreshing = true
@@ -80,7 +87,11 @@ public final class AppModel: ObservableObject {
                 self.photoRecNGPath = photoRecNGPath
                 self.writableHFSPlusTargets = writableHFSPlusSnapshot
                 self.isRefreshing = false
-                onComplete?()
+                let completions = self.pendingRefreshCompletions
+                self.pendingRefreshCompletions.removeAll()
+                for completion in completions {
+                    completion()
+                }
             }
         }
     }
@@ -90,10 +101,24 @@ public final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.log("Disk event: \(bsdName) -> \(event)")
-                self.refresh { [weak self] in
-                    guard let self = self else { return }
-                    if event == .appeared, self.autoMountEnabled, !self.daemonLoaded {
-                        self.autoMountNewDevice(bsdName: bsdName)
+                if event == .appeared {
+                    if !self.pendingAppearedBSDNames.contains(bsdName) {
+                        self.pendingAppearedBSDNames.append(bsdName)
+                    }
+                }
+                self.watcherDebounceTask?.cancel()
+                self.watcherDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled, let self = self else { return }
+                    let appeared = self.pendingAppearedBSDNames
+                    self.pendingAppearedBSDNames.removeAll()
+                    self.refresh { [weak self] in
+                        guard let self = self else { return }
+                        if self.autoMountEnabled, !self.daemonLoaded {
+                            for name in appeared {
+                                self.autoMountNewDevice(bsdName: name)
+                            }
+                        }
                     }
                 }
             }
@@ -130,14 +155,75 @@ public final class AppModel: ObservableObject {
         #endif
     }
 
-    private nonisolated static func runPrivilegedCLI(arguments: [String]) throws -> CommandResult {
-        guard let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false),
-              EngineRegistry.isBinarySafeToExecute(atPath: cliPath, requireRootOwned: false, requireElevatedSafe: true) else {
-            throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
+    private nonisolated static func resolvePrivilegedCLIPath() throws -> String {
+        let stagedCLI = PrivilegeManager.installedCLIPath
+        if FileManager.default.isExecutableFile(atPath: stagedCLI),
+           EngineRegistry.isBinarySafeToExecute(atPath: stagedCLI, requireRootOwned: true) {
+            return stagedCLI
         }
-        let command = ([cliPath] + arguments)
+        if let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false, requireElevatedSafe: true) {
+            return cliPath
+        }
+        throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
+    }
+
+    private nonisolated static func runPrivilegedCLI(arguments: [String], stdinContent: String? = nil) throws -> CommandResult {
+        let cliPath = try resolvePrivilegedCLIPath()
+        let baseCommand = ([cliPath] + arguments)
             .map { PrivilegeManager.escapeShellArgument($0) }
             .joined(separator: " ")
+
+        guard let stdinContent else {
+            let res = try PrivilegeManager.runPrivileged(command: baseCommand)
+            guard res.isSuccess else {
+                let output = res.stderr.isEmpty ? res.stdout : res.stderr
+                throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: res.exitCode, output: output)
+            }
+            return res
+        }
+
+        // Never pass secrets on command-line argv: write to an exclusive 0600 temp file,
+        // redirect into stdin, and wipe + unlink immediately after execution.
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("montserrat_secret_\(UUID().uuidString)")
+        let payload = Data(stdinContent.utf8)
+        #if canImport(Darwin)
+        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard fd >= 0 else {
+            throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: 1, output: "Unable to create secure temporary stdin file.")
+        }
+        defer {
+            // Overwrite with zeros before unlinking
+            if let wipeFd = Optional(Darwin.open(tempURL.path, O_WRONLY)), wipeFd >= 0 {
+                let zeros = [UInt8](repeating: 0, count: max(payload.count, 64))
+                _ = zeros.withUnsafeBytes { raw in
+                    Darwin.pwrite(wipeFd, raw.baseAddress, raw.count, 0)
+                }
+                Darwin.fsync(wipeFd)
+                Darwin.close(wipeFd)
+            }
+            Darwin.unlink(tempURL.path)
+        }
+        let wroteOK: Bool = payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return payload.isEmpty }
+            var total = 0
+            while total < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: total), raw.count - total)
+                if n <= 0 { return false }
+                total += n
+            }
+            return true
+        }
+        Darwin.close(fd)
+        guard wroteOK else {
+            throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: 1, output: "Unable to write secure temporary stdin file.")
+        }
+        #else
+        try payload.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        #endif
+
+        let command = "\(baseCommand) < \(PrivilegeManager.escapeShellArgument(tempURL.path))"
         let res = try PrivilegeManager.runPrivileged(command: command)
         guard res.isSuccess else {
             let output = res.stderr.isEmpty ? res.stdout : res.stderr
@@ -146,16 +232,20 @@ public final class AppModel: ObservableObject {
         return res
     }
 
-    public func mount(target: String, readOnly: Bool = false) {
+    public func mount(target: String, readOnly: Bool = false, enableHFSPlusReadWrite: Bool = false) {
         let fakeroot = useFakeroot
         lastError = nil
-        log("Mounting \(target) (RO: \(readOnly), fakeroot: \(fakeroot))...")
+        log("Mounting \(target) (RO: \(readOnly), HFS+ RW: \(enableHFSPlusReadWrite), fakeroot: \(fakeroot))...")
         statusMessage = "Mounting \(target)..."
         Task.detached {
             do {
                 if Self.requiresElevation(for: target, writeAccess: !readOnly) {
                     var args = ["mount", target]
-                    if readOnly { args.append("--read-only") }
+                    if readOnly {
+                        args.append("--read-only")
+                    } else if enableHFSPlusReadWrite {
+                        args.append("--rw")
+                    }
                     if fakeroot { args.append("--fakeroot") }
                     _ = try Self.runPrivilegedCLI(arguments: args)
                     await MainActor.run {
@@ -169,7 +259,12 @@ public final class AppModel: ObservableObject {
                     return
                 }
 
-                let req = MountRequest(target: target, readOnly: readOnly, fakeroot: fakeroot)
+                let req = MountRequest(
+                    target: target,
+                    readOnly: readOnly,
+                    fakeroot: fakeroot,
+                    enableHFSPlusReadWrite: enableHFSPlusReadWrite
+                )
                 let rec = try MountManager.shared.mount(req)
                 await MainActor.run {
                     self.log("Mounted \(rec.source) at \(rec.mountPoint)")
@@ -449,6 +544,19 @@ public final class AppModel: ObservableObject {
         statusMessage = "Unlocking LUKS..."
         Task.detached {
             do {
+                if Self.requiresElevation(for: target, writeAccess: !readOnly) {
+                    var args = ["luks", "unlock", target, "--passphrase-stdin"]
+                    if readOnly { args.append("--read-only") }
+                    let res = try Self.runPrivilegedCLI(arguments: args, stdinContent: passphrase + "\n")
+                    await MainActor.run {
+                        let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.log(summary.isEmpty ? "Unlocked \(target) via administrator authorization" : summary)
+                        self.statusMessage = "Unlocked \(target)"
+                        self.refresh()
+                    }
+                    return
+                }
+
                 let session = try ContainerManager.shared.unlockLUKS(
                     target: target,
                     passphrase: passphrase,
@@ -477,6 +585,19 @@ public final class AppModel: ObservableObject {
         statusMessage = "Activating LVM2..."
         Task.detached {
             do {
+                if Self.requiresElevation(for: target, writeAccess: !readOnly) {
+                    var args = ["lvm", "activate", target]
+                    if readOnly { args.append("--read-only") }
+                    let res = try Self.runPrivilegedCLI(arguments: args)
+                    await MainActor.run {
+                        let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.log(summary.isEmpty ? "Activated LVM2 on \(target) via administrator authorization" : summary)
+                        self.statusMessage = "Activated LVM2"
+                        self.refresh()
+                    }
+                    return
+                }
+
                 let sessions = try ContainerManager.shared.activateLVM2(
                     target: target,
                     readOnly: readOnly,
@@ -504,6 +625,17 @@ public final class AppModel: ObservableObject {
         statusMessage = "Assembling RAID..."
         Task.detached {
             do {
+                if Self.requiresElevation(for: target, writeAccess: false) {
+                    let res = try Self.runPrivilegedCLI(arguments: ["raid", "assemble", target, "--auto-siblings"])
+                    await MainActor.run {
+                        let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.log(summary.isEmpty ? "Assembled RAID array for \(target) via administrator authorization" : summary)
+                        self.statusMessage = "Assembled RAID"
+                        self.refresh()
+                    }
+                    return
+                }
+
                 // Auto-collect all visible Linux RAID partitions on external disks that share the same array UUID
                 var members = [target]
                 if let seedInfo = try? ContainerManager.shared.inspectRAIDMember(target: target), !seedInfo.setUUID.isEmpty {
@@ -546,7 +678,16 @@ public final class AppModel: ObservableObject {
                     try ContainerManager.shared.closeContainer(targetOrID: session.id)
                 } catch {
                     if !PrivilegeManager.isRoot {
-                        _ = try Self.runPrivilegedCLI(arguments: ["lock", session.id])
+                        let kindUpper = session.containerKind.uppercased()
+                        let closeArgs: [String]
+                        if kindUpper.contains("LVM") {
+                            closeArgs = ["lvm", "deactivate", session.id]
+                        } else if kindUpper.contains("RAID") {
+                            closeArgs = ["raid", "stop", session.id]
+                        } else {
+                            closeArgs = ["luks", "lock", session.id]
+                        }
+                        _ = try Self.runPrivilegedCLI(arguments: closeArgs)
                     } else {
                         throw error
                     }

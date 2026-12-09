@@ -55,13 +55,19 @@ typedef struct {
 } xfs_bmbt_t;
 
 static uint32_t xfs_calc_crc(const void *buf, size_t len, size_t crc_offset) {
-    uint8_t *copy = (uint8_t *)malloc(len);
-    if (!copy) return 0;
-    memcpy(copy, buf, len);
-    memset(copy + crc_offset, 0, 4);
-    uint32_t c = ~cowfs_crc32c(0xFFFFFFFFU, copy, len);
-    free(copy);
-    return c;
+    if (!buf || crc_offset + 4U > len) return 0;
+    const uint8_t *p = (const uint8_t *)buf;
+    static const uint8_t zeros[4] = { 0, 0, 0, 0 };
+    uint32_t crc = 0xFFFFFFFFU;
+    if (crc_offset > 0) {
+        crc = cowfs_crc32c(crc, p, crc_offset);
+    }
+    crc = cowfs_crc32c(crc, zeros, 4U);
+    size_t tail_off = crc_offset + 4U;
+    if (tail_off < len) {
+        crc = cowfs_crc32c(crc, p + tail_off, len - tail_off);
+    }
+    return ~crc;
 }
 
 static void xfs_stamp_crc(void *buf, size_t len, size_t crc_offset) {

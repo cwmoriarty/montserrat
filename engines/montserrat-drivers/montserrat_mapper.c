@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,9 @@ typedef enum {
 } map_mode_t;
 
 typedef struct {
+    pthread_rwlock_t    state_lock;
+    pthread_mutex_t     stream_lock;
+    int                 destroyed;
     map_mode_t          mode;
     int                 read_only;
     uid_t               uid;
@@ -102,33 +106,47 @@ static int mp_read(const char *path, char *buf, size_t size, off_t offset, struc
     if (offset < 0) return -EINVAL;
     uint64_t uoff = (uint64_t)offset;
     if (uoff >= g_map.virtual_size) return 0;
-    if (uoff + size > g_map.virtual_size) {
+    if (size > g_map.virtual_size - uoff) {
         size = (size_t)(g_map.virtual_size - uoff);
     }
     if (size == 0) return 0;
 
-    if (g_map.mode == MAP_MODE_LUKS) {
+    pthread_rwlock_rdlock(&g_map.state_lock);
+    if (g_map.destroyed) {
+        pthread_rwlock_unlock(&g_map.state_lock);
+        return -EIO;
+    }
+
+    int ret = -EIO;
+    if (g_map.mode == MAP_MODE_LUKS && g_map.luks_ctx) {
         int rc = cowfs_luks_pread(g_map.luks_ctx, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
+        ret = (rc < 0) ? rc : (int)size;
     } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_lv_ctx) {
         int rc = cowfs_lvm_lv_pread(g_map.lvm_lv_ctx, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
-    } else if (g_map.mode == MAP_MODE_LVM) {
+        ret = (rc < 0) ? rc : (int)size;
+    } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
         size_t done = 0;
+        ret = 0;
         while (done < size) {
             ssize_t r = pread(g_map.lvm_fd, buf + done, size - done, (off_t)(g_map.lvm_offset + uoff + done));
-            if (r <= 0) return -EIO;
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { ret = -EIO; break; }
             done += (size_t)r;
         }
-        return (int)done;
+        if (ret == 0) ret = (int)done;
     } else if (g_map.mode == MAP_MODE_RAID && g_map.raid_ctx) {
+        pthread_mutex_lock(&g_map.stream_lock);
         int rc = cowfs_mdraid_pread(g_map.raid_ctx, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
+        pthread_mutex_unlock(&g_map.stream_lock);
+        ret = (rc < 0) ? rc : (int)size;
     } else if (g_map.mode == MAP_MODE_SPARSEBUNDLE && g_map.bundle_stream) {
+        pthread_mutex_lock(&g_map.stream_lock);
         int rc = aex_stream_read(g_map.bundle_stream, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
+        pthread_mutex_unlock(&g_map.stream_lock);
+        ret = (rc < 0) ? rc : (int)size;
     }
-    return -EIO;
+    pthread_rwlock_unlock(&g_map.state_lock);
+    return ret;
 }
 
 static int mp_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
@@ -137,25 +155,35 @@ static int mp_write(const char *path, const char *buf, size_t size, off_t offset
     if (g_map.read_only) return -EROFS;
     if (offset < 0) return -EINVAL;
     uint64_t uoff = (uint64_t)offset;
-    if (uoff + size > g_map.virtual_size) return -ENOSPC;
+    if (uoff > g_map.virtual_size || size > g_map.virtual_size - uoff) return -ENOSPC;
     if (size == 0) return 0;
 
-    if (g_map.mode == MAP_MODE_LUKS) {
+    pthread_rwlock_rdlock(&g_map.state_lock);
+    if (g_map.destroyed) {
+        pthread_rwlock_unlock(&g_map.state_lock);
+        return -EIO;
+    }
+
+    int ret = -EROFS;
+    if (g_map.mode == MAP_MODE_LUKS && g_map.luks_ctx) {
         int rc = cowfs_luks_pwrite(g_map.luks_ctx, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
+        ret = (rc < 0) ? rc : (int)size;
     } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_lv_ctx) {
         int rc = cowfs_lvm_lv_pwrite(g_map.lvm_lv_ctx, uoff, size, buf);
-        return (rc < 0) ? rc : (int)size;
-    } else if (g_map.mode == MAP_MODE_LVM) {
+        ret = (rc < 0) ? rc : (int)size;
+    } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
         size_t done = 0;
+        ret = 0;
         while (done < size) {
             ssize_t w = pwrite(g_map.lvm_fd, buf + done, size - done, (off_t)(g_map.lvm_offset + uoff + done));
-            if (w <= 0) return -EIO;
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ret = -EIO; break; }
             done += (size_t)w;
         }
-        return (int)done;
+        if (ret == 0) ret = (int)done;
     }
-    return -EROFS;
+    pthread_rwlock_unlock(&g_map.state_lock);
+    return ret;
 }
 
 static int mp_fsync(const char *path, int isdatasync, struct fuse_file_info *fi) {
@@ -163,14 +191,29 @@ static int mp_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
     (void)isdatasync;
     (void)fi;
     if (g_map.read_only) return 0;
-    if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
-        return (fsync(g_map.lvm_fd) == 0) ? 0 : -errno;
+
+    pthread_rwlock_rdlock(&g_map.state_lock);
+    if (g_map.destroyed) {
+        pthread_rwlock_unlock(&g_map.state_lock);
+        return -EIO;
     }
-    return 0;
+
+    int ret = 0;
+    if (g_map.mode == MAP_MODE_LUKS && g_map.luks_ctx) {
+        ret = cowfs_luks_sync(g_map.luks_ctx);
+    } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_lv_ctx) {
+        ret = cowfs_lvm_lv_sync(g_map.lvm_lv_ctx);
+    } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
+        ret = (fsync(g_map.lvm_fd) == 0) ? 0 : -errno;
+    }
+    pthread_rwlock_unlock(&g_map.state_lock);
+    return ret;
 }
 
 static void mp_destroy(void *priv) {
     (void)priv;
+    pthread_rwlock_wrlock(&g_map.state_lock);
+    g_map.destroyed = 1;
     if (g_map.luks_ctx) {
         cowfs_luks_close(g_map.luks_ctx);
         g_map.luks_ctx = NULL;
@@ -191,6 +234,9 @@ static void mp_destroy(void *priv) {
         close(g_map.lvm_fd);
         g_map.lvm_fd = -1;
     }
+    pthread_rwlock_unlock(&g_map.state_lock);
+    pthread_mutex_destroy(&g_map.stream_lock);
+    pthread_rwlock_destroy(&g_map.state_lock);
 }
 
 static const struct fuse_operations k_map_ops = {
@@ -217,6 +263,8 @@ static int read_passphrase_stdin(char *buf, size_t cap) {
 
 int main(int argc, char **argv) {
     memset(&g_map, 0, sizeof(g_map));
+    pthread_rwlock_init(&g_map.state_lock, NULL);
+    pthread_mutex_init(&g_map.stream_lock, NULL);
     g_map.lvm_fd = -1;
     g_map.uid = getuid();
     g_map.gid = getgid();
@@ -260,7 +308,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--gid") == 0 && i + 1 < argc) {
             g_map.gid = (gid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("montserrat-mapper 1.6.0\n");
+            printf("montserrat-mapper 1.6.1\n");
             return 0;
         } else if (a[0] != '-') {
             if (pos_count < 32U) pos_args[pos_count++] = a;

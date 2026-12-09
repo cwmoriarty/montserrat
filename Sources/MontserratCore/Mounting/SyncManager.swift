@@ -13,13 +13,15 @@ public final class SyncManager: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.cwmoriarty.montserrat.sync", qos: .utility)
     private let powerQueue = DispatchQueue(label: "com.cwmoriarty.montserrat.power", qos: .utility)
+    private let powerQueueKey = DispatchSpecificKey<UInt8>()
     private var isRunning = false
+    internal var barrierSyncHook: (() -> Void)?
 
     #if canImport(IOKit)
     // IOKit system power message constants (defined as C macros in <IOKit/IOMessage.h>)
-    private static let messageCanSystemSleep: UInt32 = 0xE000_0270
-    private static let messageSystemWillSleep: UInt32 = 0xE000_0280
-    private static let messageSystemHasPoweredOn: UInt32 = 0xE000_0300
+    internal static let messageCanSystemSleep: UInt32 = 0xE000_0270
+    internal static let messageSystemWillSleep: UInt32 = 0xE000_0280
+    internal static let messageSystemHasPoweredOn: UInt32 = 0xE000_0300
 
     private var rootPowerDomain: io_connect_t = 0
     private var powerNotificationPort: IONotificationPortRef?
@@ -27,14 +29,23 @@ public final class SyncManager: @unchecked Sendable {
     #endif
 
     public init() {
+        powerQueue.setSpecific(key: powerQueueKey, value: 1)
         powerQueue.async { [weak self] in
             self?.registerPowerNotificationsLocked()
         }
     }
 
     deinit {
+        timer?.cancel()
+        timer = nil
         #if canImport(IOKit)
-        deregisterPowerNotificationsLocked()
+        if DispatchQueue.getSpecific(key: powerQueueKey) != nil {
+            deregisterPowerNotificationsLocked()
+        } else {
+            powerQueue.sync {
+                deregisterPowerNotificationsLocked()
+            }
+        }
         #endif
     }
 
@@ -67,10 +78,16 @@ public final class SyncManager: @unchecked Sendable {
             self.timer = nil
         }
 
-        powerQueue.sync {
+        if DispatchQueue.getSpecific(key: powerQueueKey) != nil {
             #if canImport(IOKit)
             self.deregisterPowerNotificationsLocked()
             #endif
+        } else {
+            powerQueue.sync {
+                #if canImport(IOKit)
+                self.deregisterPowerNotificationsLocked()
+                #endif
+            }
         }
     }
 
@@ -83,6 +100,10 @@ public final class SyncManager: @unchecked Sendable {
 
     /// Flushes dirty filesystem buffers and commits hardware barriers via F_FULLFSYNC
     public func performFullBarrierSync() {
+        if let hook = barrierSyncHook {
+            hook()
+            return
+        }
         #if canImport(Darwin)
         Darwin.sync()
 
@@ -153,10 +174,10 @@ public final class SyncManager: @unchecked Sendable {
         }
     }
 
-    private func handlePowerMessage(messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) {
+    internal func handlePowerMessage(messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) {
         switch messageType {
         case Self.messageCanSystemSleep:
-            performFullBarrierSync()
+            // Acknowledge idle sleep query without stalling; performFullBarrierSync runs once on messageSystemWillSleep.
             if rootPowerDomain != 0 {
                 IOAllowPowerChange(rootPowerDomain, Int(bitPattern: messageArgument))
             }

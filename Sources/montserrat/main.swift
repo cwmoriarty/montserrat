@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.0"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.1"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
@@ -581,8 +581,8 @@ struct MontserratCLI {
                 print("Installed and loaded com.cwmoriarty.montserratd in \(EngineRegistry.privilegedSupportDir)")
             } else {
                 if PrivilegeManager.isRoot {
-                    fputs("Error: Refusing to install montserratd from a non-root-owned path (such as a user-owned Homebrew prefix).\n", stderr)
-                    fputs("Install Montserrat from the signed .pkg or root-owned /Applications/Montserrat.app before running 'sudo montserrat daemon install'.\n", stderr)
+                    fputs("Error: Refusing to install montserratd from an untrusted or world-writable path.\n", stderr)
+                    fputs("Install Montserrat via Homebrew, DMG (/Applications/Montserrat.app), or .pkg before running 'sudo montserrat daemon install'.\n", stderr)
                 } else {
                     print("montserratd binary not found.")
                 }
@@ -795,10 +795,27 @@ struct MontserratCLI {
                 print("  Array Size:   \(info.arrayBytes) bytes")
             }
         case "assemble":
-            let members = rest.filter { !$0.hasPrefix("-") }
+            var members = rest.filter { !$0.hasPrefix("-") }
             guard !members.isEmpty else {
-                print("Usage: montserrat raid assemble <member1> [member2 ...] [--no-mount]")
+                print("Usage: montserrat raid assemble <member1> [member2 ...] [--auto-siblings] [--no-mount]")
                 exit(1)
+            }
+            if rest.contains("--auto-siblings"), let seedTarget = members.first,
+               let seedInfo = try? ContainerManager.shared.inspectRAIDMember(target: seedTarget),
+               !seedInfo.setUUID.isEmpty {
+                var seen = Set(members.map { DiskProbe.normalizeTargetPath($0) })
+                let externalDisks = DiskProbe.listDisks(includeInternal: false)
+                for disk in externalDisks {
+                    for vol in disk.volumes where vol.fileSystem.kind == .linuxRaid {
+                        let cand = DiskProbe.normalizeTargetPath("/dev/\(vol.bsdName)")
+                        if !seen.contains(cand),
+                           let candInfo = try? ContainerManager.shared.inspectRAIDMember(target: cand),
+                           candInfo.setUUID == seedInfo.setUUID {
+                            members.append(cand)
+                            seen.insert(cand)
+                        }
+                    }
+                }
             }
             let mountVol = !rest.contains("--no-mount")
             let session = try ContainerManager.shared.assembleRAID(memberPaths: members, mountInnerVolume: mountVol)
