@@ -604,6 +604,48 @@ static int xfs_write_dinode(cowfs_t *fs, uint64_t ino, uint8_t di[2048]) {
     return cowfs_io_write(fs, off, x->inodesize, di);
 }
 
+static int xfs_dinode_is_bigtime(const uint8_t *di) {
+    return di[4] >= 3U && (cfs_be64(di + 120U) & (1ULL << 3)) != 0ULL;
+}
+
+static int xfs_dinode_is_nrext64(const uint8_t *di) {
+    return di[4] >= 3U && (cfs_be64(di + 120U) & (1ULL << 4)) != 0ULL;
+}
+
+static uint64_t xfs_dinode_get_nextents(const uint8_t *di) {
+    if (xfs_dinode_is_nrext64(di)) {
+        return cfs_be64(di + 24U);
+    }
+    return cfs_be32(di + 76U);
+}
+
+static void xfs_dinode_set_nextents(uint8_t *di, uint64_t nexts) {
+    if (xfs_dinode_is_nrext64(di)) {
+        cfs_put_be64(di + 24U, nexts);
+    } else {
+        cfs_put_be32(di + 76U, (uint32_t)nexts);
+    }
+}
+
+static int64_t xfs_dinode_get_time_sec(const uint8_t *di, size_t off) {
+    if (xfs_dinode_is_bigtime(di)) {
+        uint64_t ns = cfs_be64(di + off);
+        return (int64_t)(ns / 1000000000ULL) - 2147483648LL;
+    }
+    return (int32_t)cfs_be32(di + off);
+}
+
+static void xfs_dinode_set_time_sec(uint8_t *di, size_t off, int64_t sec) {
+    if (xfs_dinode_is_bigtime(di)) {
+        int64_t shifted = sec + 2147483648LL;
+        uint64_t ns = (shifted > 0) ? ((uint64_t)shifted * 1000000000ULL) : 0ULL;
+        cfs_put_be64(di + off, ns);
+    } else {
+        cfs_put_be32(di + off, (uint32_t)sec);
+        cfs_put_be32(di + off + 4U, 0U);
+    }
+}
+
 static uint8_t mode_to_ft(uint32_t mode) {
     switch (mode & S_IFMT) {
     case S_IFREG: return 1U;
@@ -628,9 +670,9 @@ static int xfs_rw_getattr(cowfs_t *fs, uint64_t ino, cowfs_item_attrs_t *out) {
     out->nlink = (di[4] == 1U) ? cfs_be16(di + 6) : cfs_be32(di + 16);
     out->size = cfs_be64(di + 56);
     out->alloc_size = cfs_be64(di + 64) * x->bsize;
-    out->atime_sec = (int32_t)cfs_be32(di + 32);
-    out->mtime_sec = (int32_t)cfs_be32(di + 40);
-    out->ctime_sec = (int32_t)cfs_be32(di + 48);
+    out->atime_sec = xfs_dinode_get_time_sec(di, 32U);
+    out->mtime_sec = xfs_dinode_get_time_sec(di, 40U);
+    out->ctime_sec = xfs_dinode_get_time_sec(di, 48U);
     out->file_type = mode_to_ft(mode);
     return 0;
 }
@@ -646,12 +688,12 @@ static int xfs_rw_setattr(cowfs_t *fs, uint64_t ino, uint32_t mask, const cowfs_
     }
     if (mask & COWFS_ATTR_UID) cfs_put_be32(di + 8, in_attrs->uid);
     if (mask & COWFS_ATTR_GID) cfs_put_be32(di + 12, in_attrs->gid);
-    if (mask & COWFS_ATTR_ATIME) cfs_put_be32(di + 32, (uint32_t)in_attrs->atime_sec);
-    if (mask & COWFS_ATTR_MTIME) cfs_put_be32(di + 40, (uint32_t)in_attrs->mtime_sec);
+    if (mask & COWFS_ATTR_ATIME) xfs_dinode_set_time_sec(di, 32U, in_attrs->atime_sec);
+    if (mask & COWFS_ATTR_MTIME) xfs_dinode_set_time_sec(di, 40U, in_attrs->mtime_sec);
     if (mask & COWFS_ATTR_SIZE) {
         cfs_put_be64(di + 56, in_attrs->size);
     }
-    cfs_put_be32(di + 48, (uint32_t)time(NULL));
+    xfs_dinode_set_time_sec(di, 48U, (int64_t)time(NULL));
     return xfs_write_dinode(fs, ino, di);
 }
 
@@ -728,8 +770,10 @@ static int xfs_load_dir_entries(cowfs_t *fs, uint64_t dir_ino, xfs_dir_list_t *o
     }
 
     if (fmt == XFS_FMT_EXTENTS) {
-        uint32_t nexts = cfs_be32(di + 76);
-        if (nexts > fork_cap / 16U) nexts = (uint32_t)(fork_cap / 16U);
+        uint64_t raw_nexts = xfs_dinode_get_nextents(di);
+        uint32_t nexts = (raw_nexts > (uint64_t)(fork_cap / 16U))
+            ? (uint32_t)(fork_cap / 16U)
+            : (uint32_t)raw_nexts;
         uint64_t leaf_blocks = (32ULL << 30) >> x->blocklog;
         uint8_t *blk = (uint8_t *)malloc(x->bsize);
         if (!blk) return -ENOMEM;
@@ -824,14 +868,14 @@ static int xfs_save_dir_entries(cowfs_t *fs, uint64_t dir_ino, const xfs_dir_lis
             pos = p2 + ilen;
         }
         cfs_put_be64(di + 56, pos);
-        cfs_put_be32(di + 40, (uint32_t)time(NULL));
-        cfs_put_be32(di + 48, (uint32_t)time(NULL));
+        xfs_dinode_set_time_sec(di, 40U, (int64_t)time(NULL));
+        xfs_dinode_set_time_sec(di, 48U, (int64_t)time(NULL));
         return xfs_write_dinode(fs, dir_ino, di);
     }
 
     /* Promote or update XDB3 / XD2B single-block directory */
     uint64_t dir_fsb = 0;
-    if (di[5] == XFS_FMT_EXTENTS && cfs_be32(di + 76) >= 1U) {
+    if (di[5] == XFS_FMT_EXTENTS && xfs_dinode_get_nextents(di) >= 1ULL) {
         xfs_bmbt_t bm;
         xfs_unpack_bmbt(di + fork_off, &bm);
         dir_fsb = bm.startblock;
@@ -841,7 +885,7 @@ static int xfs_save_dir_entries(cowfs_t *fs, uint64_t dir_ino, const xfs_dir_lis
         di[5] = XFS_FMT_EXTENTS;
         memset(di + fork_off, 0, fork_cap);
         xfs_pack_bmbt(di + fork_off, 0ULL, dir_fsb, 1ULL);
-        cfs_put_be32(di + 76, 1U);
+        xfs_dinode_set_nextents(di, 1ULL);
         cfs_put_be64(di + 64, 1ULL);
     }
 
@@ -903,8 +947,8 @@ static int xfs_save_dir_entries(cowfs_t *fs, uint64_t dir_ino, const xfs_dir_lis
     if (rc != 0) return rc;
 
     cfs_put_be64(di + 56, x->bsize);
-    cfs_put_be32(di + 40, (uint32_t)time(NULL));
-    cfs_put_be32(di + 48, (uint32_t)time(NULL));
+    xfs_dinode_set_time_sec(di, 40U, (int64_t)time(NULL));
+    xfs_dinode_set_time_sec(di, 48U, (int64_t)time(NULL));
     return xfs_write_dinode(fs, dir_ino, di);
 }
 
@@ -950,6 +994,61 @@ static int xfs_rw_lookup(cowfs_t *fs, uint64_t dir_ino, const char *name, uint64
     return found ? 0 : -ENOENT;
 }
 
+static int xfs_bmbt_lookup_block(
+    cowfs_t *fs,
+    const xfs_rw_t *x,
+    uint64_t fsb,
+    int depth,
+    uint64_t lblk,
+    xfs_bmbt_t *out_bm,
+    int *out_found
+) {
+    if (depth > 8) return -EIO;
+    uint64_t byte_off = xfs_fsb_off(x, fsb);
+    if (byte_off == UINT64_MAX) return -EIO;
+
+    uint8_t *blk = (uint8_t *)malloc(x->bsize);
+    if (!blk) return -ENOMEM;
+    int rc = cowfs_io_read(fs, byte_off, x->bsize, blk);
+    if (rc != 0) { free(blk); return rc; }
+
+    uint32_t magic = cfs_be32(blk + 0);
+    size_t hdr_sz = (magic == 0x424D4133U) ? 72U : ((magic == 0x424D4150U) ? 24U : 0U);
+    if (hdr_sz == 0) { free(blk); return -EIO; }
+
+    uint16_t level = cfs_be16(blk + 4);
+    uint16_t numrecs = cfs_be16(blk + 6);
+    if (level == 0) {
+        size_t max_recs = (x->bsize - hdr_sz) / 16U;
+        if (numrecs > max_recs) numrecs = (uint16_t)max_recs;
+        for (uint16_t i = 0; i < numrecs; i++) {
+            xfs_bmbt_t bm;
+            xfs_unpack_bmbt(blk + hdr_sz + (size_t)i * 16U, &bm);
+            if (lblk >= bm.startoff && lblk < bm.startoff + bm.blockcount) {
+                *out_bm = bm;
+                *out_found = 1;
+                break;
+            }
+        }
+    } else {
+        size_t max_ptrs = (x->bsize - hdr_sz) / 16U;
+        if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
+        size_t ptr_base = hdr_sz + max_ptrs * 8U;
+        uint16_t chosen = 0;
+        for (uint16_t i = 0; i < numrecs; i++) {
+            uint64_t k = cfs_be64(blk + hdr_sz + (size_t)i * 8U);
+            if (k <= lblk) chosen = i;
+            else break;
+        }
+        if (numrecs > 0) {
+            uint64_t child_fsb = cfs_be64(blk + ptr_base + (size_t)chosen * 8U);
+            rc = xfs_bmbt_lookup_block(fs, x, child_fsb, depth + 1, lblk, out_bm, out_found);
+        }
+    }
+    free(blk);
+    return rc;
+}
+
 static int xfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read) {
     const xfs_rw_t *x = (const xfs_rw_t *)fs->priv;
     uint8_t di[2048];
@@ -973,8 +1072,10 @@ static int xfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length
         return 0;
     }
 
-    uint32_t nexts = cfs_be32(di + 76);
-    if (nexts > fork_cap / 16U) nexts = (uint32_t)(fork_cap / 16U);
+    uint64_t raw_nexts = xfs_dinode_get_nextents(di);
+    uint32_t nexts = (raw_nexts > (uint64_t)(fork_cap / 16U))
+        ? (uint32_t)(fork_cap / 16U)
+        : (uint32_t)raw_nexts;
     uint8_t *dst = (uint8_t *)buffer;
     memset(dst, 0, to_read);
     size_t done = 0;
@@ -986,16 +1087,41 @@ static int xfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length
         size_t chunk = x->bsize - boff;
         if (chunk > to_read - done) chunk = to_read - done;
 
-        for (uint32_t e = 0; e < nexts; e++) {
-            xfs_bmbt_t bm;
-            xfs_unpack_bmbt(fork + (size_t)e * 16U, &bm);
-            if (lblk >= bm.startoff && lblk < bm.startoff + bm.blockcount && !bm.unwritten) {
-                uint64_t disk_off = xfs_fsb_off(x, bm.startblock + (lblk - bm.startoff));
-                if (disk_off == UINT64_MAX) return -EIO;
-                rc = cowfs_io_read(fs, disk_off + boff, chunk, dst + done);
-                if (rc != 0) return rc;
-                break;
+        xfs_bmbt_t found_bm;
+        int found = 0;
+        if (di[5] == XFS_FMT_EXTENTS) {
+            for (uint32_t e = 0; e < nexts; e++) {
+                xfs_bmbt_t bm;
+                xfs_unpack_bmbt(fork + (size_t)e * 16U, &bm);
+                if (lblk >= bm.startoff && lblk < bm.startoff + bm.blockcount) {
+                    found_bm = bm;
+                    found = 1;
+                    break;
+                }
             }
+        } else if (di[5] == XFS_FMT_BTREE && fork_cap >= 4U) {
+            uint16_t numrecs = cfs_be16(fork + 2U);
+            size_t max_ptrs = (fork_cap - 4U) / 16U;
+            if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
+            size_t ptr_base = 4U + max_ptrs * 8U;
+            uint16_t chosen = 0;
+            for (uint16_t i = 0; i < numrecs; i++) {
+                uint64_t k = cfs_be64(fork + 4U + (size_t)i * 8U);
+                if (k <= lblk) chosen = i;
+                else break;
+            }
+            if (numrecs > 0) {
+                uint64_t child_fsb = cfs_be64(fork + ptr_base + (size_t)chosen * 8U);
+                rc = xfs_bmbt_lookup_block(fs, x, child_fsb, 1, lblk, &found_bm, &found);
+                if (rc != 0) return rc;
+            }
+        }
+
+        if (found && !found_bm.unwritten) {
+            uint64_t disk_off = xfs_fsb_off(x, found_bm.startblock + (lblk - found_bm.startoff));
+            if (disk_off == UINT64_MAX) return -EIO;
+            rc = cowfs_io_read(fs, disk_off + boff, chunk, dst + done);
+            if (rc != 0) return rc;
         }
         done += chunk;
     }
@@ -1015,8 +1141,8 @@ static int xfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
 
     uint8_t *fork = di + fork_off;
     uint32_t max_exts = (uint32_t)(fork_cap / 16U);
-    uint32_t nexts = cfs_be32(di + 76);
-    if (nexts > max_exts) nexts = max_exts;
+    uint64_t raw_nexts = xfs_dinode_get_nextents(di);
+    uint32_t nexts = (raw_nexts > max_exts) ? max_exts : (uint32_t)raw_nexts;
     uint64_t nblocks = cfs_be64(di + 64);
 
     const uint8_t *src = (const uint8_t *)buffer;
@@ -1073,9 +1199,9 @@ static int xfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
     uint64_t old_size = cfs_be64(di + 56);
     if (offset + length > old_size) cfs_put_be64(di + 56, offset + length);
     cfs_put_be64(di + 64, nblocks);
-    cfs_put_be32(di + 76, nexts);
-    cfs_put_be32(di + 40, (uint32_t)time(NULL));
-    cfs_put_be32(di + 48, (uint32_t)time(NULL));
+    xfs_dinode_set_nextents(di, nexts);
+    xfs_dinode_set_time_sec(di, 40U, (int64_t)time(NULL));
+    xfs_dinode_set_time_sec(di, 48U, (int64_t)time(NULL));
 
     rc = xfs_write_dinode(fs, ino, di);
     if (rc == 0) *out_written = done;
