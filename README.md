@@ -44,7 +44,7 @@ Mount, read, write, check, and format Linux, Windows NTFS, and archival drives o
 | Mode | Supported Formats |
 | :--- | :--- |
 | **Read & Write** | `ext2`, `ext3`, `ext4`, `XFS`, `Btrfs`, `NTFS`, and opt-in clean `HFS+` (`--rw`) |
-| **Read-Only** | `F2FS`, `Bcachefs`, `OpenZFS` (single-disk, stripe, mirror, RAID-Z1/Z2), `ReiserFS`, `UDF`, `UFS/UFS2`, `JFS`, `SquashFS`, `EROFS`, `ISO9660`, `CramFS`, `ROMFS`, `Minix`, `SysV`, `Classic HFS` |
+| **Read-Only** | `F2FS`, `Bcachefs`, `OpenZFS` (single-disk, stripe, mirror, RAID-Z1/Z2), multi-device `Btrfs` (`RAID0/1/1C3/1C4/10/5/6`, Zstd, degraded recovery), `ReiserFS`, `UDF`, `UFS/UFS2`, `JFS`, `SquashFS` (Zlib/Zstd), `EROFS`, `ISO9660`, `CramFS`, `ROMFS`, `Minix`, `SysV`, `Classic HFS` |
 | **Backups & Containers** | `.sparsebundle`, `.backupbundle`, Time Machine `Backups.backupdb`, APFS snapshots, `LUKS1` / `LUKS2` (`PBKDF2` & `Argon2id`), `LVM2`, Linux `mdadm` `RAID-0/1/5` |
 | **Recovery** | One-click diagnostic handoff to [TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG) |
 
@@ -60,8 +60,9 @@ sudo montserrat mount /dev/disk4s1
 sudo montserrat mount /dev/disk4s1 --read-only
 sudo montserrat mount /dev/disk4s1 --rw          # opt-in read-write on clean HFS+
 
-# Mount a multi-disk OpenZFS pool (stripe, mirror, or RAID-Z1/Z2)
+# Mount a multi-disk OpenZFS or Btrfs pool (RAID0/1/1C3/1C4/10/5/6 or RAID-Z1/Z2)
 sudo montserrat mount /dev/disk4s1,/dev/disk5s1,/dev/disk6s1
+sudo montserrat mount --ro /dev/disk4s1 --extra-dev /dev/disk5s1 --extra-dev /dev/disk6s1
 
 # Unmount or eject safely
 sudo montserrat unmount /Volumes/Data

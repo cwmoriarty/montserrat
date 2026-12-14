@@ -163,7 +163,31 @@ public final class MountManager: @unchecked Sendable {
         return normalized
     }
 
-    /// Builds the command-line arguments passed to the selected FUSE engine, including `--extra-dev` for multi-vdev pools.
+    /// Selects ordered FUSE engine binary candidates for a mount request.
+    /// Multi-device pools (OpenZFS vdevs, Btrfs RAID0/1/1C3/1C4/10/5/6) always route through
+    /// `legacyfs-mount` / `fuse-*` so `--extra-dev` member paths are passed through.
+    /// Single-device read-only Btrfs mounts also prefer `fuse-btrfs` / `legacyfs-mount` for full Zstd and RAID profile support.
+    public static func engineCandidates(
+        for fsKind: FileSystemKind,
+        readOnly: Bool = false,
+        hasExtraDevices: Bool = false
+    ) -> [String] {
+        let base = fsKind.engineCandidates
+        if hasExtraDevices {
+            let legacyCandidates = base.filter {
+                $0 == "legacyfs-mount" || EngineRegistry.legacyFSDriverAliases.contains($0)
+            }
+            if !legacyCandidates.isEmpty {
+                return legacyCandidates
+            }
+        }
+        if readOnly && fsKind == .btrfs {
+            return ["fuse-btrfs", "legacyfs-mount", "btrfsfuse"]
+        }
+        return base
+    }
+
+    /// Builds the command-line arguments passed to the selected FUSE engine, including `--extra-dev` for multi-device pools.
     public static func buildEngineArguments(
         fsKind: FileSystemKind,
         engineName: String,
@@ -231,8 +255,11 @@ public final class MountManager: @unchecked Sendable {
             throw MontserratError.unsupportedFileSystem(fsKind.displayName)
         }
 
+        let isMultiDevicePool = !extraDevicePaths.isEmpty
         let effectiveReadOnly: Bool
-        if fsKind.supportsOptInReadWrite {
+        if isMultiDevicePool && fsKind == .btrfs {
+            effectiveReadOnly = true
+        } else if fsKind.supportsOptInReadWrite {
             effectiveReadOnly = request.readOnly || !request.enableHFSPlusReadWrite
             if !effectiveReadOnly && !BackupBundleManager.shared.canMountReadWrite(target: targetPath) {
                 throw MontserratError.mountFailed(
@@ -306,7 +333,7 @@ public final class MountManager: @unchecked Sendable {
         let logFileURL = stateDir.appendingPathComponent("\(resolvedMountURL.lastPathComponent).log")
 
         // 4. Native Apple FSKit Backend (macOS 15.4+ without requiring FUSE-T)
-        // Multi-device pools (e.g. multi-vdev OpenZFS) use FUSE-T so all member devices are passed to legacyfs-mount.
+        // Multi-device pools (OpenZFS, Btrfs RAID) use FUSE-T so all member devices are passed to legacyfs-mount.
         let canAttemptFSKit = isBlockDevice &&
                               extraDevicePaths.isEmpty &&
                               fsKind.isFSKitCapable &&
@@ -346,10 +373,15 @@ public final class MountManager: @unchecked Sendable {
             throw MontserratError.fuseTNotInstalled
         }
 
-        // 5. Resolve FUSE-T Engine (prefer user-space RW or upstream FUSE binary, then fall back to legacyfs-mount)
+        // 5. Resolve FUSE-T Engine (prefer user-space RW or upstream FUSE binary, or legacyfs-mount for multi-device pools / RO Btrfs)
         var resolvedEngineName: String? = nil
         var resolvedEnginePath: String? = nil
-        for candidate in fsKind.engineCandidates {
+        let candidates = Self.engineCandidates(
+            for: fsKind,
+            readOnly: effectiveReadOnly,
+            hasExtraDevices: isMultiDevicePool
+        )
+        for candidate in candidates {
             if let found = EngineRegistry.findBinary(candidate) {
                 resolvedEngineName = candidate
                 resolvedEnginePath = found

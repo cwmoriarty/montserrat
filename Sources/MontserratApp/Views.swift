@@ -14,8 +14,9 @@ struct DiskMenuView: View {
     @State private var luksReadOnly = false
     @State private var showingRepairConfirmation = false
     @State private var repairTarget = ""
-    @State private var showingZFSPoolSheet = false
-    @State private var selectedZFSDevices: Set<String> = []
+    @State private var showingPoolSheet = false
+    @State private var poolSheetKind: FileSystemKind? = nil
+    @State private var selectedPoolDevices: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -77,16 +78,17 @@ struct DiskMenuView: View {
                     Button("Mount Backup...") {
                         model.chooseAndMountBackupBundle()
                     }
-                    Button("Mount ZFS Pool...") {
-                        selectedZFSDevices = defaultZFSSelection()
-                        showingZFSPoolSheet = true
+                    Button("Mount Multi-Disk Pool...") {
+                        poolSheetKind = nil
+                        selectedPoolDevices = defaultPoolSelection(preferredKind: nil)
+                        showingPoolSheet = true
                     }
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.mini)
                 .font(.system(size: 10))
                 .fixedSize()
-                .help("Mount a backup bundle, disk image, or multi-disk OpenZFS pool")
+                .help("Mount a backup bundle, disk image, or multi-disk OpenZFS/Btrfs pool")
 
                 Button(model.daemonLoaded ? "Uninstall Daemon" : "Install Daemon") {
                     model.toggleDaemonInstall()
@@ -180,11 +182,12 @@ struct DiskMenuView: View {
                                     repairTarget = "/dev/\(bsd)"
                                     showingRepairConfirmation = true
                                 },
-                                onMountZFSPool: { bsd in
-                                    var initial = defaultZFSSelection()
+                                onMountPool: { bsd, kind in
+                                    poolSheetKind = kind
+                                    var initial = defaultPoolSelection(preferredKind: kind)
                                     initial.insert("/dev/\(bsd)")
-                                    selectedZFSDevices = initial
-                                    showingZFSPoolSheet = true
+                                    selectedPoolDevices = initial
+                                    showingPoolSheet = true
                                 }
                             )
                         }
@@ -273,14 +276,15 @@ struct DiskMenuView: View {
                 }
             )
         }
-        .sheet(isPresented: $showingZFSPoolSheet) {
-            MountZFSPoolSheet(
+        .sheet(isPresented: $showingPoolSheet) {
+            MountPoolSheet(
                 disks: model.disks,
-                selectedDevices: $selectedZFSDevices,
-                onCancel: { showingZFSPoolSheet = false },
+                preferredKind: poolSheetKind,
+                selectedDevices: $selectedPoolDevices,
+                onCancel: { showingPoolSheet = false },
                 onMount: { orderedTargets in
-                    showingZFSPoolSheet = false
-                    model.mountZFSPool(targets: orderedTargets)
+                    showingPoolSheet = false
+                    model.mountMultiDiskPool(targets: orderedTargets, poolKind: poolSheetKind)
                 }
             )
         }
@@ -290,11 +294,18 @@ struct DiskMenuView: View {
         }
     }
 
-    private func defaultZFSSelection() -> Set<String> {
+    private func defaultPoolSelection(preferredKind: FileSystemKind?) -> Set<String> {
         var selection = Set<String>()
         for disk in model.disks {
-            for vol in disk.volumes where vol.fileSystem.kind == .zfs && !vol.isMounted {
-                selection.insert("/dev/\(vol.bsdName)")
+            for vol in disk.volumes where !vol.isMounted {
+                let kind = vol.fileSystem.kind
+                if let preferredKind {
+                    if kind == preferredKind {
+                        selection.insert("/dev/\(vol.bsdName)")
+                    }
+                } else if kind == .zfs || kind == .btrfs {
+                    selection.insert("/dev/\(vol.bsdName)")
+                }
             }
         }
         return selection
@@ -393,7 +404,7 @@ struct DiskCard: View {
     let onFormat: (String) -> Void
     let onUnlockLUKS: (String) -> Void
     let onRequestRepair: (String) -> Void
-    let onMountZFSPool: (String) -> Void
+    let onMountPool: (String, FileSystemKind) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -426,7 +437,7 @@ struct DiskCard: View {
                     onFormat: { onFormat(vol.bsdName) },
                     onUnlockLUKS: { onUnlockLUKS(vol.bsdName) },
                     onRequestRepair: { onRequestRepair(vol.bsdName) },
-                    onMountZFSPool: { onMountZFSPool(vol.bsdName) }
+                    onMountPool: { onMountPool(vol.bsdName, vol.fileSystem.kind) }
                 )
             }
         }
@@ -446,7 +457,7 @@ struct VolumeRow: View {
     let onFormat: () -> Void
     let onUnlockLUKS: () -> Void
     let onRequestRepair: () -> Void
-    let onMountZFSPool: () -> Void
+    let onMountPool: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -497,6 +508,11 @@ struct VolumeRow: View {
                 Menu {
                     Button("Mount Read-Only") {
                         model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
+                    }
+                    if vol.fileSystem.kind == .btrfs {
+                        Button("Mount Btrfs Pool...") {
+                            onMountPool()
+                        }
                     }
                     Button("Check (Read-Only)") {
                         model.checkReadOnly(target: "/dev/\(vol.bsdName)")
@@ -575,7 +591,7 @@ struct VolumeRow: View {
                 Menu {
                     if vol.fileSystem.kind == .zfs {
                         Button("Mount ZFS Pool...") {
-                            onMountZFSPool()
+                            onMountPool()
                         }
                         Divider()
                     }
@@ -820,8 +836,9 @@ struct UnlockLUKSSheet: View {
     }
 }
 
-struct MountZFSPoolSheet: View {
+struct MountPoolSheet: View {
     let disks: [DiskInfo]
+    let preferredKind: FileSystemKind?
     @Binding var selectedDevices: Set<String>
     let onCancel: () -> Void
     let onMount: ([String]) -> Void
@@ -833,7 +850,8 @@ struct MountZFSPoolSheet: View {
         let diskName: String
         let label: String?
         let fsName: String
-        let isZFS: Bool
+        let isPoolMember: Bool
+        let matchesPreferred: Bool
         let sizeText: String
     }
 
@@ -843,11 +861,33 @@ struct MountZFSPoolSheet: View {
         return f
     }()
 
+    private var titleText: String {
+        switch preferredKind {
+        case .btrfs: return "Mount Multi-Disk Btrfs Pool"
+        case .zfs: return "Mount Multi-Disk OpenZFS Pool"
+        default: return "Mount Multi-Disk Pool"
+        }
+    }
+
+    private var subtitleText: String {
+        switch preferredKind {
+        case .btrfs:
+            return "Select two or more partitions from the same Btrfs pool (RAID0/1/1C3/1C4/10/5/6). Mounted read-only."
+        case .zfs:
+            return "Select two or more partitions from the same OpenZFS pool (stripe, mirror, or RAID-Z1/Z2). Mounted read-only."
+        default:
+            return "Select two or more partitions from the same OpenZFS or Btrfs pool. Mounted read-only."
+        }
+    }
+
     private var candidates: [CandidatePartition] {
         var items: [CandidatePartition] = []
         for disk in disks {
             for vol in disk.volumes where !vol.isMounted {
                 let devPath = "/dev/\(vol.bsdName)"
+                let kind = vol.fileSystem.kind
+                let isPool = (kind == .zfs || kind == .btrfs)
+                let matchesPref = preferredKind.map { kind == $0 } ?? isPool
                 items.append(
                     CandidatePartition(
                         id: devPath,
@@ -855,16 +895,20 @@ struct MountZFSPoolSheet: View {
                         bsdName: vol.bsdName,
                         diskName: disk.name,
                         label: vol.fileSystem.label,
-                        fsName: vol.fileSystem.kind.displayName.uppercased(),
-                        isZFS: vol.fileSystem.kind == .zfs,
+                        fsName: kind.displayName.uppercased(),
+                        isPoolMember: isPool,
+                        matchesPreferred: matchesPref,
                         sizeText: Self.byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max))))
                     )
                 )
             }
         }
         return items.sorted { lhs, rhs in
-            if lhs.isZFS != rhs.isZFS {
-                return lhs.isZFS
+            if lhs.matchesPreferred != rhs.matchesPreferred {
+                return lhs.matchesPreferred
+            }
+            if lhs.isPoolMember != rhs.isPoolMember {
+                return lhs.isPoolMember
             }
             return lhs.bsdName.localizedStandardCompare(rhs.bsdName) == .orderedAscending
         }
@@ -877,10 +921,10 @@ struct MountZFSPoolSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Mount Multi-Disk OpenZFS Pool")
+                Text(titleText)
                     .font(.system(size: 13, weight: .semibold))
 
-                Text("Select two or more external partitions that belong to the same ZFS pool (stripe, mirror, or RAID-Z1/Z2).")
+                Text(subtitleText)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -924,7 +968,7 @@ struct MountZFSPoolSheet: View {
 
                                             Text(item.fsName)
                                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                                .foregroundColor(item.isZFS ? .accentColor : .secondary)
+                                                .foregroundColor(item.matchesPreferred ? .accentColor : .secondary)
                                                 .padding(.horizontal, 4)
                                                 .padding(.vertical, 1)
                                                 .background(Color(NSColor.quaternaryLabelColor))

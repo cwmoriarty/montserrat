@@ -508,7 +508,7 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.6.1")
+        #expect(ver == "0.7.0")
         #expect(String(cString: aex_version()) == "0.4.1")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
@@ -587,6 +587,67 @@ struct MontserratCoreTests {
             "/dev/disk8s1",
             "/Volumes/BCH_ARCHIVE"
         ])
+    }
+
+    @Test("Verify multi-device Btrfs engine routing, --extra-dev arguments, and MountRecord tracking")
+    func testMultiDeviceBtrfsPoolPlumbingAndMountRecord() throws {
+        // Single-device RW Btrfs uses btrfsfuse first; RO prefers fuse-btrfs/legacyfs-mount (Zstd + RAID profiles);
+        // multi-device Btrfs strictly routes through fuse-btrfs / legacyfs-mount so --extra-dev is honored.
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: false, hasExtraDevices: false) == ["btrfsfuse", "fuse-btrfs", "legacyfs-mount"])
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: true, hasExtraDevices: false) == ["fuse-btrfs", "legacyfs-mount", "btrfsfuse"])
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: true, hasExtraDevices: true) == ["fuse-btrfs", "legacyfs-mount"])
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: false, hasExtraDevices: true) == ["fuse-btrfs", "legacyfs-mount"])
+
+        let resolvedBtrfs = MountManager.resolveTargetDevices(
+            target: "/dev/disk10s1",
+            extraDevices: ["disk11s1", "/dev/disk12s1"]
+        )
+        #expect(resolvedBtrfs == ["/dev/disk10s1", "/dev/disk11s1", "/dev/disk12s1"])
+
+        let btrfsPoolArgs = MountManager.buildEngineArguments(
+            fsKind: .btrfs,
+            engineName: "fuse-btrfs",
+            enginePath: "/opt/homebrew/opt/montserrat/engines/bin/legacyfs-mount",
+            optionsString: "ro,volname=BTRFS_RAID5,uid=501,gid=20",
+            targetDevices: resolvedBtrfs,
+            mountPoint: "/Volumes/BTRFS_RAID5"
+        )
+        #expect(btrfsPoolArgs == [
+            "-f",
+            "-t", "btrfs",
+            "--extra-dev", "/dev/disk11s1",
+            "--extra-dev", "/dev/disk12s1",
+            "-o", "ro,volname=BTRFS_RAID5,uid=501,gid=20",
+            "/dev/disk10s1",
+            "/Volumes/BTRFS_RAID5"
+        ])
+
+        let rec = MountRecord(
+            source: resolvedBtrfs.joined(separator: ","),
+            bsdName: "disk10s1",
+            wholeDiskBSDName: "disk10",
+            mountPoint: "/Volumes/BTRFS_RAID5",
+            fileSystem: .btrfs,
+            engine: "fuse-btrfs",
+            enginePath: "/opt/homebrew/opt/montserrat/engines/bin/legacyfs-mount",
+            pid: 42424,
+            readOnly: true,
+            volumeName: "BTRFS_RAID5",
+            logFile: "/tmp/btrfs-raid5.log",
+            createdMountPoint: true
+        )
+        #expect(rec.memberBSDNames == ["disk10s1", "disk11s1", "disk12s1"])
+        #expect(rec.memberWholeDiskBSDNames == ["disk10", "disk11", "disk12"])
+        #expect(rec.matchesDevice("/dev/disk10s1"))
+        #expect(rec.matchesDevice("/dev/disk11s1"))
+        #expect(rec.matchesDevice("disk12s1"))
+        #expect(!rec.matchesDevice("/dev/disk13s1"))
+        #expect(rec.matchesDiskOrMember(bsdName: "disk11"))
+        #expect(rec.matchesDiskOrMember(bsdName: "disk12s1"))
+        #expect(!rec.matchesDiskOrMember(bsdName: "disk13"))
+
+        let roundTripped = try JSONDecoder().decode(MountRecord.self, from: JSONEncoder().encode(rec))
+        #expect(roundTripped == rec)
     }
 
     @Test("Verify read-only legacyfs tier, upstream-first engine candidates, and container flags")

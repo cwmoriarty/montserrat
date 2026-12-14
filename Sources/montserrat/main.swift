@@ -60,7 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.6.1"
+                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.0"
                 print("montserrat version \(version) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
@@ -102,7 +102,7 @@ struct MontserratCLI {
           install-fuse-t                   Install bundled FUSE-T runtime package
 
         Mount Options:
-          --read-only, -r                  Mount in read-only mode
+          --read-only, --ro, -r            Mount in read-only mode
           --at <path>                      Custom mount point directory
           --backend <auto|fskit|fuse-t>    Mount runtime preference on macOS 15.4+ (default: auto)
           --auto-repair                    Run automatic repair before mounting if volume is unclean
@@ -110,7 +110,7 @@ struct MontserratCLI {
           --allow-other                    Allow other local macOS user accounts to access the mount
           --fakeroot                       Enable ext4 fakeroot ownership mapping
           --rw                             Opt in to journal-safe read-write on clean HFS+ volumes
-          --extra-dev <disk|file>          Additional member device for multi-vdev OpenZFS pools (repeatable)
+          --extra-dev <disk|file>          Additional member device for multi-device OpenZFS or Btrfs pools (repeatable)
           --timeout <seconds>              Mount timeout in seconds (default: 30)
 
         Format Options:
@@ -305,7 +305,7 @@ struct MontserratCLI {
         let target = resolvedDevices.first ?? DiskProbe.normalizeTargetPath(rawTarget)
         let extraDevices = Array(resolvedDevices.dropFirst())
 
-        let readOnly = args.contains("--read-only") || args.contains("-r")
+        let readOnly = args.contains("--read-only") || args.contains("--ro") || args.contains("-r")
         let allowUnclean = args.contains("--allow-unclean")
         let autoRepair = args.contains("--auto-repair")
         let allowOther = args.contains("--allow-other")
@@ -351,6 +351,8 @@ struct MontserratCLI {
         print("  Mode:        \(record.readOnly ? "Read-Only" : "Read-Write")")
         if record.fileSystem.isReadOnlySupported {
             print("  Notice:      \(record.fileSystem.displayName) is mounted in read-only archival mode.")
+        } else if !extraDevices.isEmpty && record.fileSystem == .btrfs {
+            print("  Notice:      Multi-device Btrfs pools are mounted read-only via \(record.engine).")
         } else if !readOnly && record.readOnly {
             print("  Notice:      Volume was mounted read-only because the filesystem requires check/repair.")
             print("               Run 'montserrat repair \(target)' to repair, or pass '--auto-repair'.")
