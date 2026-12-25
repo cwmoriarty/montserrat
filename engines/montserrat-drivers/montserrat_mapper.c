@@ -249,6 +249,11 @@ static const struct fuse_operations k_map_ops = {
     .destroy = mp_destroy,
 };
 
+static void secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0) *p++ = 0;
+}
+
 static int read_passphrase_stdin(char *buf, size_t cap) {
     if (!fgets(buf, (int)cap, stdin)) {
         buf[0] = '\0';
@@ -302,13 +307,19 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--size") == 0 && i + 1 < argc) {
             g_map.virtual_size = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(a, "--name") == 0 && i + 1 < argc) {
-            snprintf(g_map.file_name, sizeof(g_map.file_name), "%s", argv[++i]);
+            const char *nm = argv[++i];
+            if (!nm || nm[0] == '\0' || strchr(nm, '/') != NULL ||
+                strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) {
+                fprintf(stderr, "montserrat-mapper: invalid --name value\n");
+                return 1;
+            }
+            snprintf(g_map.file_name, sizeof(g_map.file_name), "%s", nm);
         } else if (strcmp(a, "--uid") == 0 && i + 1 < argc) {
             g_map.uid = (uid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--gid") == 0 && i + 1 < argc) {
             g_map.gid = (gid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("montserrat-mapper 1.7.0\n");
+            printf("montserrat-mapper 1.7.1\n");
             return 0;
         } else if (a[0] != '-') {
             if (pos_count < 32U) pos_args[pos_count++] = a;
@@ -337,7 +348,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         int rc = cowfs_luks_unlock(members[0], pass, g_map.read_only, &g_map.luks_ctx);
-        memset(pass, 0, sizeof(pass));
+        secure_zero(pass, sizeof(pass));
         if (rc != 0) {
             fprintf(stderr, "montserrat-mapper: LUKS unlock failed on %s: %s\n", members[0], strerror(-rc));
             return (rc == -EACCES) ? 2 : 1;
@@ -375,7 +386,7 @@ int main(int argc, char **argv) {
             pw_ptr = pass;
         }
         int rc = aex_stream_open_path(members[0], pw_ptr, &g_map.bundle_stream);
-        memset(pass, 0, sizeof(pass));
+        secure_zero(pass, sizeof(pass));
         if (rc != 0) {
             fprintf(stderr, "montserrat-mapper: sparsebundle open failed on %s: %s\n", members[0], aex_strerror(rc));
             return (rc == -EACCES) ? 2 : 1;

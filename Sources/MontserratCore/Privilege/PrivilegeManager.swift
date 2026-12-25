@@ -148,8 +148,12 @@ public enum PrivilegeManager {
             paths.appleExplorerMount
         ].compactMap { $0 }
         for bin in binEngines {
-            let name = URL(fileURLWithPath: bin).lastPathComponent
-            copyCommands.append("/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(bin)) \(escapeShellArgument("\(supportDir)/engines/bin/\(name)"))")
+            let resolved = URL(fileURLWithPath: bin).resolvingSymlinksInPath().path
+            let name = URL(fileURLWithPath: resolved).lastPathComponent
+            let dst = "\(supportDir)/engines/bin/\(name)"
+            if resolved != dst {
+                copyCommands.append("/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(resolved)) \(escapeShellArgument(dst))")
+            }
         }
         if paths.legacyfsMount != nil {
             for alias in EngineRegistry.legacyFSDriverAliases {
@@ -167,8 +171,12 @@ public enum PrivilegeManager {
             paths.btrfsck
         ].compactMap { $0 }
         for sbin in sbinEngines {
-            let name = URL(fileURLWithPath: sbin).lastPathComponent
-            copyCommands.append("/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(sbin)) \(escapeShellArgument("\(supportDir)/engines/sbin/\(name)"))")
+            let resolved = URL(fileURLWithPath: sbin).resolvingSymlinksInPath().path
+            let name = URL(fileURLWithPath: resolved).lastPathComponent
+            let dst = "\(supportDir)/engines/sbin/\(name)"
+            if resolved != dst {
+                copyCommands.append("/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(resolved)) \(escapeShellArgument(dst))")
+            }
         }
 
         let plistContent = generateLaunchdPlist(daemonExecutablePath: installedDaemonPath)

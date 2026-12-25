@@ -83,6 +83,7 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
 
     private var slots: [CacheSlot]
     private var accessCounter: UInt64 = 0
+    private var writeGeneration: UInt64 = 0
 
     init(resource: FSBlockDeviceResource) {
         self.resource = resource
@@ -95,6 +96,7 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
 
     func invalidateCache() {
         cacheLock.lock()
+        writeGeneration &+= 1
         for slot in slots {
             slot.blockIndex = UInt64.max
             slot.validLength = 0
@@ -109,6 +111,7 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
         let lastByte = offset &+ UInt64(length - 1)
         let lastBlock = lastByte / bs
         cacheLock.lock()
+        writeGeneration &+= 1
         for slot in slots {
             if slot.blockIndex != UInt64.max && slot.blockIndex >= firstBlock && slot.blockIndex <= lastBlock {
                 slot.blockIndex = UInt64.max
@@ -185,6 +188,7 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
             let chunk = min(remaining, blockSize - inBlkOff)
 
             cacheLock.lock()
+            let genAtStart = writeGeneration
             accessCounter &+= 1
             let stamp = accessCounter
 
@@ -267,22 +271,24 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
             }
 
             cacheLock.lock()
-            accessCounter &+= 1
-            let storeStamp = accessCounter
-            var victim = slots[0]
-            for slot in slots {
-                if slot.blockIndex == blkIdx {
-                    victim = slot
-                    break
+            if writeGeneration == genAtStart {
+                accessCounter &+= 1
+                let storeStamp = accessCounter
+                var victim = slots[0]
+                for slot in slots {
+                    if slot.blockIndex == blkIdx {
+                        victim = slot
+                        break
+                    }
+                    if slot.blockIndex == UInt64.max || slot.lastUsed < victim.lastUsed {
+                        victim = slot
+                    }
                 }
-                if slot.blockIndex == UInt64.max || slot.lastUsed < victim.lastUsed {
-                    victim = slot
-                }
+                victim.blockIndex = blkIdx
+                victim.validLength = got
+                victim.lastUsed = storeStamp
+                victim.data = tmp
             }
-            victim.blockIndex = blkIdx
-            victim.validLength = got
-            victim.lastUsed = storeStamp
-            victim.data = tmp
             cacheLock.unlock()
 
             dstOff += avail
@@ -2673,13 +2679,25 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         let readOnly = !blockResource.isWritable || probe.fileSystem.isReadOnlySupported || requestedReadOnly
 
         if probe.fileSystem.isCowFS {
+            if readOnly || !requestedReadWrite {
+                let legacyVol = LegacyFSVolume(
+                    volumeID: volumeID,
+                    volumeName: volumeName,
+                    resource: blockResource
+                )
+                if legacyVol.isMounted {
+                    registerVolume(.legacy(legacyVol), for: blockResource)
+                    reply(legacyVol, nil)
+                    return
+                }
+            }
             let cowKind: cowfs_kind_t = (probe.fileSystem == .xfs) ? COWFS_KIND_XFS : COWFS_KIND_BTRFS
             let cowVol = CowFSKitVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,
                 kind: cowKind,
                 resource: blockResource,
-                readOnly: readOnly
+                readOnly: readOnly || !requestedReadWrite
             )
             guard cowVol.isMounted else {
                 reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))

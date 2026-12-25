@@ -64,6 +64,7 @@ typedef struct {
     uint64_t next_oid;
     uint64_t next_dir_index;
     uint64_t alloc_logical;
+    int      complex_layout; /* Non-zero if ROOT_TREE/CHUNK_TREE contains items RW sync cannot losslessly rewrite */
     int      tree_loaded;
     int      dirty;
 } btrfs_rw_t;
@@ -75,8 +76,8 @@ static void btrfs_stamp_node_crc(uint8_t *node, size_t len) {
 }
 
 static uint32_t btrfs_name_hash(const char *name, size_t len) {
-    /* Linux btrfs_name_hash: ~crc32c(0xfffffffe, name, len) */
-    return ~cowfs_crc32c(0xFFFFFFFEU, name, len);
+    /* Linux fs/btrfs/misc.h: btrfs_name_hash(name, len) = crc32c_le((u32)~1, name, len) (no final XOR) */
+    return cowfs_crc32c(0xFFFFFFFEU, name, len);
 }
 
 static void btrfs_put_disk_key(uint8_t p[17], uint64_t oid, uint8_t type, uint64_t off) {
@@ -384,17 +385,35 @@ static void btrfs_del_item_at(btrfs_rw_t *b, size_t idx) {
     b->item_count--;
 }
 
-static const btrfs_mem_item_t *btrfs_find_item(const btrfs_rw_t *b, uint64_t oid, uint8_t type, uint64_t off) {
+static size_t btrfs_lower_bound(const btrfs_rw_t *b, uint64_t oid, uint8_t type, uint64_t off) {
     btrfs_mem_item_t probe = { oid, type, off, NULL, 0 };
     size_t lo = 0, hi = b->item_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2U;
-        int c = btrfs_item_cmp(&b->items[mid], &probe);
-        if (c == 0) return &b->items[mid];
-        if (c < 0) lo = mid + 1U;
+        if (btrfs_item_cmp(&b->items[mid], &probe) < 0) lo = mid + 1U;
         else hi = mid;
     }
+    return lo;
+}
+
+static const btrfs_mem_item_t *btrfs_find_item(const btrfs_rw_t *b, uint64_t oid, uint8_t type, uint64_t off) {
+    size_t idx = btrfs_lower_bound(b, oid, type, off);
+    if (idx < b->item_count &&
+        b->items[idx].oid == oid &&
+        b->items[idx].type == type &&
+        b->items[idx].offset == off) {
+        return &b->items[idx];
+    }
     return NULL;
+}
+
+static uint64_t btrfs_rw_parent_ino(const btrfs_rw_t *b, uint64_t ino) {
+    if (ino == b->root_dir_oid) return b->root_dir_oid;
+    size_t idx = btrfs_lower_bound(b, ino, BTRFS_INODE_REF_KEY, 0ULL);
+    if (idx < b->item_count && b->items[idx].oid == ino && b->items[idx].type == BTRFS_INODE_REF_KEY) {
+        return b->items[idx].offset;
+    }
+    return b->root_dir_oid;
 }
 
 static int btrfs_load_node_recursive(cowfs_t *fs, uint64_t logical, int depth, int is_chunk_or_root_mode) {
@@ -425,8 +444,11 @@ static int btrfs_load_node_recursive(cowfs_t *fs, uint64_t logical, int depth, i
 
             if (is_chunk_or_root_mode == 1) { /* CHUNK_TREE */
                 if (type == BTRFS_CHUNK_ITEM_KEY && dsz >= 80U) {
-                    b->chunks = (btrfs_cmap_t *)realloc(b->chunks, (b->chunk_count + 1U) * sizeof(btrfs_cmap_t));
-                    if (b->chunks) {
+                    uint16_t nstr = cfs_le16(body + 44U);
+                    if (nstr > 1U) b->complex_layout = 1;
+                    btrfs_cmap_t *nc = (btrfs_cmap_t *)realloc(b->chunks, (b->chunk_count + 1U) * sizeof(btrfs_cmap_t));
+                    if (nc) {
+                        b->chunks = nc;
                         b->chunks[b->chunk_count].logical = off;
                         b->chunks[b->chunk_count].length = cfs_le64(body + 0);
                         b->chunks[b->chunk_count].physical = cfs_le64(body + 48 + 8);
@@ -436,12 +458,19 @@ static int btrfs_load_node_recursive(cowfs_t *fs, uint64_t logical, int depth, i
             } else if (is_chunk_or_root_mode == 2) { /* ROOT_TREE */
                 if (oid == BTRFS_FS_TREE_OID && type == BTRFS_ROOT_ITEM_KEY && dsz >= 184U) {
                     b->fs_root_logical = cfs_le64(body + 176);
+                } else {
+                    /* Multi-tree Linux Btrfs volumes (EXTENT_TREE, DEV_TREE, CSUM_TREE, subvolumes, etc.)
+                     * must not have their ROOT_TREE overwritten with a single FS_TREE item. */
+                    b->complex_layout = 1;
                 }
             } else { /* FS_TREE */
                 if (type == BTRFS_EXTENT_DATA_KEY && dsz >= 53U && body[20] == 1U) {
                     uint64_t dbytenr = cfs_le64(body + 21);
                     uint64_t dnbytes = cfs_le64(body + 29);
                     if (dbytenr + dnbytes > b->alloc_logical) b->alloc_logical = dbytenr + dnbytes;
+                }
+                if (type == BTRFS_EXTENT_DATA_KEY && dsz >= 21U && body[16] != 0U && body[16] != 1U) {
+                    b->complex_layout = 1;
                 }
                 (void)btrfs_put_item(b, oid, type, off, body, dsz);
             }
@@ -503,7 +532,10 @@ static int btrfs_rw_mount(cowfs_t *fs) {
         size_t clen = 48U + (size_t)nstr * 32U;
         if (pos + 17U + clen > sys_sz) break;
         if (ktype == BTRFS_CHUNK_ITEM_KEY) {
-            b->chunks = (btrfs_cmap_t *)realloc(b->chunks, (b->chunk_count + 1U) * sizeof(btrfs_cmap_t));
+            if (nstr > 1U) b->complex_layout = 1;
+            btrfs_cmap_t *nc = (btrfs_cmap_t *)realloc(b->chunks, (b->chunk_count + 1U) * sizeof(btrfs_cmap_t));
+            if (!nc) { free(b->chunks); free(b); fs->priv = NULL; return -ENOMEM; }
+            b->chunks = nc;
             b->chunks[b->chunk_count].logical = koff;
             b->chunks[b->chunk_count].length = cfs_le64(ch + 0);
             b->chunks[b->chunk_count].physical = cfs_le64(ch + 48 + 8);
@@ -526,6 +558,9 @@ static int btrfs_rw_mount(cowfs_t *fs) {
         fs->priv = NULL;
         return rc;
     }
+    if (b->complex_layout) {
+        fs->read_only = 1;
+    }
     b->alloc_logical = ((b->alloc_logical + b->nodesize - 1ULL) / b->nodesize) * b->nodesize;
     b->tree_loaded = 1;
     return 0;
@@ -545,7 +580,7 @@ static int btrfs_alloc_logical(btrfs_rw_t *b, uint64_t bytes, uint64_t *out_logi
 /* Commit Copy-on-Write FS_TREE (single leaf or 2-level root->leaves) + ROOT_TREE + superblock */
 static int btrfs_rw_sync(cowfs_t *fs) {
     btrfs_rw_t *b = (btrfs_rw_t *)fs->priv;
-    if (!b || !b->dirty || fs->read_only) return 0;
+    if (!b || !b->dirty || fs->read_only || b->complex_layout) return 0;
 
     b->generation++;
 
@@ -553,6 +588,7 @@ static int btrfs_rw_sync(cowfs_t *fs) {
     typedef struct { uint64_t bytenr; uint8_t first_key[17]; } leaf_ref_t;
     leaf_ref_t *leaves = NULL;
     size_t leaf_count = 0;
+    size_t leaf_cap = 0;
 
     size_t idx = 0;
     while (idx < b->item_count || leaf_count == 0) {
@@ -598,43 +634,72 @@ static int btrfs_rw_sync(cowfs_t *fs) {
         free(leaf);
         if (rc != 0) { free(leaves); return rc; }
 
-        leaves = (leaf_ref_t *)realloc(leaves, (leaf_count + 1U) * sizeof(leaf_ref_t));
+        if (leaf_count == leaf_cap) {
+            size_t ncap = leaf_cap ? leaf_cap * 2U : 16U;
+            leaf_ref_t *nl = (leaf_ref_t *)realloc(leaves, ncap * sizeof(leaf_ref_t));
+            if (!nl) { free(leaves); return -ENOMEM; }
+            leaves = nl;
+            leaf_cap = ncap;
+        }
         leaves[leaf_count].bytenr = leaf_log;
         memcpy(leaves[leaf_count].first_key, first_key, 17U);
         leaf_count++;
         if (idx >= b->item_count) break;
     }
 
-    uint64_t new_fs_root = leaves[0].bytenr;
+    /* Build arbitrary-height CoW internal B-tree levels (prevents heap overflow when leaf_count > max_kp) */
+    const size_t max_kp = (b->nodesize - BTRFS_HDR_SZ) / 33U;
     uint8_t fs_root_level = 0U;
+    leaf_ref_t *cur_level = leaves;
+    size_t cur_count = leaf_count;
 
-    if (leaf_count > 1U) {
-        b->alloc_logical = ((b->alloc_logical + b->nodesize - 1ULL) / b->nodesize) * b->nodesize;
-        int rc = btrfs_alloc_logical(b, b->nodesize, &new_fs_root);
-        if (rc != 0) { free(leaves); return rc; }
+    while (cur_count > 1U) {
+        if (fs_root_level >= 7U) { free(cur_level); return -EFBIG; }
+        size_t next_cap = (cur_count + max_kp - 1U) / max_kp;
+        leaf_ref_t *next_level = (leaf_ref_t *)malloc(next_cap * sizeof(leaf_ref_t));
+        if (!next_level) { free(cur_level); return -ENOMEM; }
+        size_t next_count = 0;
 
-        uint8_t *inode = (uint8_t *)calloc(1, b->nodesize);
-        if (!inode) { free(leaves); return -ENOMEM; }
-        memcpy(inode + 32, b->fsid, 16U);
-        cfs_put_le64(inode + 48, new_fs_root);
-        cfs_put_le64(inode + 56, 1ULL);
-        cfs_put_le64(inode + 80, b->generation);
-        cfs_put_le64(inode + 88, BTRFS_FS_TREE_OID);
-        cfs_put_le32(inode + 96, (uint32_t)leaf_count);
-        inode[100] = 1U;
-        for (size_t l = 0; l < leaf_count; l++) {
-            uint8_t *kp = inode + BTRFS_HDR_SZ + l * 33U;
-            memcpy(kp, leaves[l].first_key, 17U);
-            cfs_put_le64(kp + 17U, leaves[l].bytenr);
-            cfs_put_le64(kp + 25U, b->generation);
+        for (size_t off = 0; off < cur_count; off += max_kp) {
+            size_t chunk = (cur_count - off < max_kp) ? (cur_count - off) : max_kp;
+            uint64_t node_log = 0;
+            b->alloc_logical = ((b->alloc_logical + b->nodesize - 1ULL) / b->nodesize) * b->nodesize;
+            int rc = btrfs_alloc_logical(b, b->nodesize, &node_log);
+            if (rc != 0) { free(next_level); free(cur_level); return rc; }
+
+            uint8_t *inode = (uint8_t *)calloc(1, b->nodesize);
+            if (!inode) { free(next_level); free(cur_level); return -ENOMEM; }
+            memcpy(inode + 32, b->fsid, 16U);
+            cfs_put_le64(inode + 48, node_log);
+            cfs_put_le64(inode + 56, 1ULL);
+            cfs_put_le64(inode + 80, b->generation);
+            cfs_put_le64(inode + 88, BTRFS_FS_TREE_OID);
+            cfs_put_le32(inode + 96, (uint32_t)chunk);
+            inode[100] = (uint8_t)(fs_root_level + 1U);
+            for (size_t l = 0; l < chunk; l++) {
+                uint8_t *kp = inode + BTRFS_HDR_SZ + l * 33U;
+                memcpy(kp, cur_level[off + l].first_key, 17U);
+                cfs_put_le64(kp + 17U, cur_level[off + l].bytenr);
+                cfs_put_le64(kp + 25U, b->generation);
+            }
+            btrfs_stamp_node_crc(inode, b->nodesize);
+            rc = btrfs_rw_write_logical(fs, node_log, b->nodesize, inode);
+            free(inode);
+            if (rc != 0) { free(next_level); free(cur_level); return rc; }
+
+            next_level[next_count].bytenr = node_log;
+            memcpy(next_level[next_count].first_key, cur_level[off].first_key, 17U);
+            next_count++;
         }
-        btrfs_stamp_node_crc(inode, b->nodesize);
-        rc = btrfs_rw_write_logical(fs, new_fs_root, b->nodesize, inode);
-        free(inode);
-        if (rc != 0) { free(leaves); return rc; }
-        fs_root_level = 1U;
+
+        free(cur_level);
+        cur_level = next_level;
+        cur_count = next_count;
+        fs_root_level++;
     }
-    free(leaves);
+
+    uint64_t new_fs_root = cur_level[0].bytenr;
+    free(cur_level);
 
     /* CoW ROOT_TREE leaf pointing FS_TREE (5) to new_fs_root */
     uint64_t new_root_tree = 0;
@@ -750,12 +815,13 @@ static int btrfs_rw_readdir(cowfs_t *fs, uint64_t dir_ino, uint64_t start_cookie
     uint64_t idx = 0;
     if (idx >= start_cookie && !cb(user_ctx, ".", dir_ino, 2U, idx + 1ULL)) return 0;
     idx++;
-    if (idx >= start_cookie && !cb(user_ctx, "..", b->root_dir_oid, 2U, idx + 1ULL)) return 0;
+    if (idx >= start_cookie && !cb(user_ctx, "..", btrfs_rw_parent_ino(b, dir_ino), 2U, idx + 1ULL)) return 0;
     idx++;
 
-    for (size_t i = 0; i < b->item_count; i++) {
+    for (size_t i = btrfs_lower_bound(b, dir_ino, BTRFS_DIR_INDEX_KEY, 0ULL); i < b->item_count; i++) {
         const btrfs_mem_item_t *it = &b->items[i];
-        if (it->oid != dir_ino || it->type != BTRFS_DIR_INDEX_KEY || it->len < 30U) continue;
+        if (it->oid != dir_ino || it->type != BTRFS_DIR_INDEX_KEY) break;
+        if (it->len < 30U) continue;
         uint64_t child_oid = cfs_le64(it->data + 0);
         uint8_t ktype = it->data[8];
         uint16_t nl = cfs_le16(it->data + 27U);
@@ -775,14 +841,23 @@ static int btrfs_rw_readdir(cowfs_t *fs, uint64_t dir_ino, uint64_t start_cookie
 static int btrfs_rw_lookup(cowfs_t *fs, uint64_t dir_ino, const char *name, uint64_t *out_ino) {
     const btrfs_rw_t *b = (const btrfs_rw_t *)fs->priv;
     if (strcmp(name, ".") == 0) { *out_ino = dir_ino; return 0; }
-    if (strcmp(name, "..") == 0) { *out_ino = b->root_dir_oid; return 0; }
+    if (strcmp(name, "..") == 0) { *out_ino = btrfs_rw_parent_ino(b, dir_ino); return 0; }
 
     size_t nlen = strlen(name);
-    for (size_t i = 0; i < b->item_count; i++) {
+    uint64_t nhash = btrfs_name_hash(name, nlen);
+    const btrfs_mem_item_t *hit = btrfs_find_item(b, dir_ino, BTRFS_DIR_ITEM_KEY, nhash);
+    if (hit && hit->len >= 30U + nlen &&
+        cfs_le16(hit->data + 27U) == nlen &&
+        memcmp(hit->data + 30U, name, nlen) == 0 &&
+        hit->data[8] == BTRFS_INODE_ITEM_KEY) {
+        *out_ino = cfs_le64(hit->data + 0);
+        return 0;
+    }
+
+    for (size_t i = btrfs_lower_bound(b, dir_ino, BTRFS_DIR_INDEX_KEY, 0ULL); i < b->item_count; i++) {
         const btrfs_mem_item_t *it = &b->items[i];
-        if (it->oid == dir_ino &&
-            (it->type == BTRFS_DIR_INDEX_KEY || it->type == BTRFS_DIR_ITEM_KEY) &&
-            it->len >= 30U + nlen) {
+        if (it->oid != dir_ino || it->type != BTRFS_DIR_INDEX_KEY) break;
+        if (it->len >= 30U + nlen) {
             uint16_t nl = cfs_le16(it->data + 27U);
             if (nl == nlen && memcmp(it->data + 30U, name, nlen) == 0 && it->data[8] == BTRFS_INODE_ITEM_KEY) {
                 *out_ino = cfs_le64(it->data + 0);
@@ -806,9 +881,10 @@ static int btrfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t leng
     memset(dst, 0, to_read);
     uint64_t req_end = offset + to_read;
 
-    for (size_t i = 0; i < b->item_count; i++) {
+    for (size_t i = btrfs_lower_bound(b, ino, BTRFS_EXTENT_DATA_KEY, 0ULL); i < b->item_count; i++) {
         const btrfs_mem_item_t *it = &b->items[i];
-        if (it->oid != ino || it->type != BTRFS_EXTENT_DATA_KEY || it->len < 21U) continue;
+        if (it->oid != ino || it->type != BTRFS_EXTENT_DATA_KEY) break;
+        if (it->len < 21U) continue;
         uint64_t eoff = it->offset;
         uint64_t ram_bytes = cfs_le64(it->data + 8U);
         uint8_t comp = it->data[16U];
@@ -823,15 +899,18 @@ static int btrfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t leng
                 uint64_t ov_e = (req_end < eoff + elen) ? req_end : (eoff + elen);
                 memcpy(dst + (ov_s - offset), it->data + 21U + (ov_s - eoff), (size_t)(ov_e - ov_s));
             } else if (comp == 1U) {
+                if (elen == 0U || elen > (1ULL << 20)) return -EIO;
                 uint8_t *ub = (uint8_t *)malloc((size_t)elen);
                 if (!ub) return -ENOMEM;
                 uLongf dlen = (uLongf)elen;
-                if (uncompress(ub, &dlen, it->data + 21U, inl_sz) == Z_OK) {
-                    uint64_t ov_s = (offset > eoff) ? offset : eoff;
-                    uint64_t ov_e = (req_end < eoff + dlen) ? req_end : (eoff + dlen);
-                    if (ov_e > ov_s) memcpy(dst + (ov_s - offset), ub + (ov_s - eoff), (size_t)(ov_e - ov_s));
-                }
+                int zrc = uncompress(ub, &dlen, it->data + 21U, inl_sz);
+                if (zrc != Z_OK) { free(ub); return -EIO; }
+                uint64_t ov_s = (offset > eoff) ? offset : eoff;
+                uint64_t ov_e = (req_end < eoff + dlen) ? req_end : (eoff + dlen);
+                if (ov_e > ov_s) memcpy(dst + (ov_s - offset), ub + (ov_s - eoff), (size_t)(ov_e - ov_s));
                 free(ub);
+            } else {
+                return -ENOTSUP;
             }
         } else if (etype == 1U && it->len >= 53U) {
             uint64_t dbytenr = cfs_le64(it->data + 21U);
@@ -845,16 +924,23 @@ static int btrfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t leng
             if (comp == 0U) {
                 rc = btrfs_rw_read_logical(fs, dbytenr + in_off + (ov_s - eoff), clen, dst + (ov_s - offset));
                 if (rc != 0) return rc;
-            } else if (comp == 1U && dnbytes <= (4ULL << 20) && ram_bytes <= (16ULL << 20)) {
+            } else if (comp == 1U) {
+                if (dnbytes == 0U || dnbytes > (4ULL << 20) || ram_bytes == 0U || ram_bytes > (16ULL << 20)) return -EIO;
                 uint8_t *cb = (uint8_t *)malloc((size_t)dnbytes);
                 uint8_t *ub = (uint8_t *)malloc((size_t)ram_bytes);
-                if (cb && ub && btrfs_rw_read_logical(fs, dbytenr, (size_t)dnbytes, cb) == 0) {
-                    uLongf dlen = (uLongf)ram_bytes;
-                    if (uncompress(ub, &dlen, cb, (uLong)dnbytes) == Z_OK) {
-                        memcpy(dst + (ov_s - offset), ub + in_off + (ov_s - eoff), clen);
-                    }
+                if (!cb || !ub) { free(cb); free(ub); return -ENOMEM; }
+                rc = btrfs_rw_read_logical(fs, dbytenr, (size_t)dnbytes, cb);
+                if (rc != 0) { free(cb); free(ub); return rc; }
+                uLongf dlen = (uLongf)ram_bytes;
+                if (uncompress(ub, &dlen, cb, (uLong)dnbytes) != Z_OK) { free(cb); free(ub); return -EIO; }
+                uint64_t rel = ov_s - eoff;
+                if (in_off > (uint64_t)dlen || rel > (uint64_t)dlen - in_off || (uint64_t)clen > (uint64_t)dlen - in_off - rel) {
+                    free(cb); free(ub); return -EIO;
                 }
+                memcpy(dst + (ov_s - offset), ub + in_off + rel, clen);
                 free(cb); free(ub);
+            } else {
+                return -ENOTSUP;
             }
         }
     }
@@ -871,8 +957,10 @@ static int btrfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t len
     if ((mode & S_IFMT) != S_IFREG) return -EINVAL;
     if (length == 0) { *out_written = 0; return 0; }
 
+    if (offset > (64ULL << 20) || (uint64_t)length > (64ULL << 20) - offset) return -EFBIG;
     uint64_t cur_size = cfs_le64(ii->data + 16U);
-    uint64_t new_size = (offset + length > cur_size) ? (offset + length) : cur_size;
+    uint64_t write_end = offset + (uint64_t)length;
+    uint64_t new_size = (write_end > cur_size) ? write_end : cur_size;
     if (new_size > (64ULL << 20)) return -EFBIG;
 
     /* Read full existing file bytes, overlay write range, and store CoW inline (<2K) or regular extent */
@@ -880,15 +968,15 @@ static int btrfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t len
     if (!merged) return -ENOMEM;
     if (cur_size > 0) {
         size_t got = 0;
-        (void)btrfs_rw_read(fs, ino, 0, (size_t)cur_size, merged, &got);
+        int rrc = btrfs_rw_read(fs, ino, 0, (size_t)cur_size, merged, &got);
+        if (rrc != 0) { free(merged); return rrc; }
     }
     memcpy(merged + offset, buffer, length);
 
     /* Remove previous EXTENT_DATA items for this inode */
-    for (size_t i = b->item_count; i > 0; i--) {
-        if (b->items[i - 1U].oid == ino && b->items[i - 1U].type == BTRFS_EXTENT_DATA_KEY) {
-            btrfs_del_item_at(b, i - 1U);
-        }
+    size_t ext_start = btrfs_lower_bound(b, ino, BTRFS_EXTENT_DATA_KEY, 0ULL);
+    while (ext_start < b->item_count && b->items[ext_start].oid == ino && b->items[ext_start].type == BTRFS_EXTENT_DATA_KEY) {
+        btrfs_del_item_at(b, ext_start);
     }
 
     int rc = 0;
@@ -977,6 +1065,7 @@ static int btrfs_create_common(cowfs_t *fs, uint64_t dir_ino, const char *name, 
     uint64_t existing = 0;
     if (btrfs_rw_lookup(fs, dir_ino, name, &existing) == 0) return -EEXIST;
 
+    if (sym_target && strlen(sym_target) > 4096U) return -ENAMETOOLONG;
     uint64_t oid = b->next_oid++;
     time_t now = time(NULL);
     uint8_t ibuf[160];
@@ -1028,8 +1117,9 @@ static int btrfs_remove_common(cowfs_t *fs, uint64_t dir_ino, const char *name, 
     if (btrfs_rw_lookup(fs, dir_ino, name, &target_oid) != 0) return -ENOENT;
 
     if (want_dir) {
-        for (size_t i = 0; i < b->item_count; i++) {
-            if (b->items[i].oid == target_oid && b->items[i].type == BTRFS_DIR_INDEX_KEY) return -ENOTEMPTY;
+        size_t chk = btrfs_lower_bound(b, target_oid, BTRFS_DIR_INDEX_KEY, 0ULL);
+        if (chk < b->item_count && b->items[chk].oid == target_oid && b->items[chk].type == BTRFS_DIR_INDEX_KEY) {
+            return -ENOTEMPTY;
         }
     }
 
@@ -1073,11 +1163,9 @@ static int btrfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, 
         uint64_t cur = new_dir;
         for (size_t depth = 0; depth < 4096U && cur != root_oid && cur != 0; depth++) {
             uint64_t parent = 0;
-            for (size_t i = 0; i < b->item_count; i++) {
-                if (b->items[i].oid == cur && b->items[i].type == BTRFS_INODE_REF_KEY) {
-                    parent = b->items[i].offset;
-                    break;
-                }
+            size_t pidx = btrfs_lower_bound(b, cur, BTRFS_INODE_REF_KEY, 0ULL);
+            if (pidx < b->item_count && b->items[pidx].oid == cur && b->items[pidx].type == BTRFS_INODE_REF_KEY) {
+                parent = b->items[pidx].offset;
             }
             if (parent == moved_oid) return -EINVAL;
             if (parent == 0 || parent == cur) break;
@@ -1085,10 +1173,13 @@ static int btrfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, 
         }
     }
 
-    /* Remove any existing destination entry */
+    /* Remove any existing destination entry (respecting destination type & non-empty check) */
     uint64_t dst_oid = 0;
     if (btrfs_rw_lookup(fs, new_dir, new_name, &dst_oid) == 0 && dst_oid != moved_oid) {
-        (void)btrfs_remove_common(fs, new_dir, new_name, attr.file_type == 2U);
+        cowfs_item_attrs_t dattr;
+        if (btrfs_rw_getattr(fs, dst_oid, &dattr) != 0) return -ENOENT;
+        int rm_rc = btrfs_remove_common(fs, new_dir, new_name, dattr.file_type == 2U);
+        if (rm_rc != 0) return rm_rc;
     }
 
     /* Remove old directory links (preserving moved_oid's INODE_ITEM and EXTENT_DATA) */
@@ -1112,6 +1203,7 @@ static int btrfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, 
 }
 
 static int btrfs_rw_readlink(cowfs_t *fs, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len) {
+    if (!buffer || buffer_cap == 0) return -EINVAL;
     size_t got = 0;
     int rc = btrfs_rw_read(fs, ino, 0, buffer_cap - 1U, buffer, &got);
     if (rc != 0) return rc;

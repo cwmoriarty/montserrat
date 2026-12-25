@@ -508,8 +508,8 @@ struct MontserratCoreTests {
     func testCLegacyFSLinkage() {
         #expect(montserrat_legacyfs_linked() == 1)
         let ver = String(cString: legacyfs_version())
-        #expect(ver == "0.7.0")
-        #expect(String(cString: aex_version()) == "0.4.1")
+        #expect(ver == "0.7.1")
+        #expect(String(cString: aex_version()) == "0.4.3")
 
         var tablePtr: UnsafePointer<legacyfs_format_desc_t>?
         let count = legacyfs_supported_formats(&tablePtr)

@@ -142,11 +142,13 @@ public enum EngineRegistry {
             searchDirs.append(contentsOf: customPaths)
         }
 
-        // 1. Privileged root-owned installation paths (always searched first)
-        searchDirs.append("\(privilegedSupportDir)/bin")
-        searchDirs.append("\(privilegedSupportDir)/engines/bin")
-        searchDirs.append("\(privilegedSupportDir)/engines/sbin")
-        searchDirs.append("/Library/PrivilegedHelperTools")
+        // 1. For root daemon execution, always prefer root-owned staged binaries first.
+        if mustBeRootOwned {
+            searchDirs.append("\(privilegedSupportDir)/bin")
+            searchDirs.append("\(privilegedSupportDir)/engines/bin")
+            searchDirs.append("\(privilegedSupportDir)/engines/sbin")
+            searchDirs.append("/Library/PrivilegedHelperTools")
+        }
 
         // 2. Application Bundle resource paths (Montserrat.app/Contents/Resources)
         if let resURL = Bundle.main.resourceURL {
@@ -174,6 +176,14 @@ public enum EngineRegistry {
             searchDirs.append("\(execDir)/../share/montserrat/engines/sbin")
             searchDirs.append("\(execDir)/../engines/out/bin")
             searchDirs.append("\(execDir)/../engines/out/sbin")
+        }
+
+        // 4. Privileged root-owned fallback for non-daemon callers (avoid shadowing newer app/Homebrew installs)
+        if !mustBeRootOwned {
+            searchDirs.append("\(privilegedSupportDir)/bin")
+            searchDirs.append("\(privilegedSupportDir)/engines/bin")
+            searchDirs.append("\(privilegedSupportDir)/engines/sbin")
+            searchDirs.append("/Library/PrivilegedHelperTools")
         }
 
         // 4. Standard system and Homebrew prefixes
@@ -434,23 +444,24 @@ public enum EngineRegistry {
 
     /// Discovers the packaged `MontserratFSKit.appex` extension bundle for registration with `pluginkit`.
     public static func findFSKitExtensionBundle() -> String? {
-        var candidates: [String] = [
-            "/Applications/Montserrat.app/Contents/PlugIns/MontserratFSKit.appex",
-            "\(privilegedSupportDir)/FSKit/MontserratFSKit.appex",
-            "/opt/homebrew/opt/montserrat/FSKit/MontserratFSKit.appex",
-            "/opt/homebrew/opt/montserrat/share/montserrat/FSKit/MontserratFSKit.appex",
-            "/opt/homebrew/share/montserrat/FSKit/MontserratFSKit.appex",
-            "/usr/local/opt/montserrat/FSKit/MontserratFSKit.appex",
-            "/usr/local/share/montserrat/FSKit/MontserratFSKit.appex"
-        ]
+        var candidates: [String] = []
         if let bundlePlugIns = Bundle.main.builtInPlugInsPath {
-            candidates.insert("\(bundlePlugIns)/MontserratFSKit.appex", at: 0)
+            candidates.append("\(bundlePlugIns)/MontserratFSKit.appex")
         }
         if let execDir = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().path {
             candidates.append("\(execDir)/../PlugIns/MontserratFSKit.appex")
             candidates.append("\(execDir)/../FSKit/MontserratFSKit.appex")
             candidates.append("\(execDir)/../share/montserrat/FSKit/MontserratFSKit.appex")
         }
+        candidates.append(contentsOf: [
+            "/Applications/Montserrat.app/Contents/PlugIns/MontserratFSKit.appex",
+            "/opt/homebrew/opt/montserrat/FSKit/MontserratFSKit.appex",
+            "/opt/homebrew/opt/montserrat/share/montserrat/FSKit/MontserratFSKit.appex",
+            "/opt/homebrew/share/montserrat/FSKit/MontserratFSKit.appex",
+            "/usr/local/opt/montserrat/FSKit/MontserratFSKit.appex",
+            "/usr/local/share/montserrat/FSKit/MontserratFSKit.appex",
+            "\(privilegedSupportDir)/FSKit/MontserratFSKit.appex"
+        ])
         if geteuid() != 0 {
             let cwd = FileManager.default.currentDirectoryPath
             candidates.append("\(cwd)/dist/FSKit/MontserratFSKit.appex")

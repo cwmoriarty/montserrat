@@ -30,7 +30,7 @@ public final class AppModel: ObservableObject {
     private var pendingAppearedBSDNames: [String] = []
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.1"
     }
 
     public init() {
@@ -156,13 +156,13 @@ public final class AppModel: ObservableObject {
     }
 
     private nonisolated static func resolvePrivilegedCLIPath() throws -> String {
+        if let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false, requireElevatedSafe: true) {
+            return cliPath
+        }
         let stagedCLI = PrivilegeManager.installedCLIPath
         if FileManager.default.isExecutableFile(atPath: stagedCLI),
            EngineRegistry.isBinarySafeToExecute(atPath: stagedCLI, requireRootOwned: true) {
             return stagedCLI
-        }
-        if let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false, requireElevatedSafe: true) {
-            return cliPath
         }
         throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
     }

@@ -44,6 +44,7 @@ typedef struct {
     uint8_t  uuid[16];
     uint64_t alloc_cursor_fsb; /* sequential allocator cursor for AG 0 writes */
     uint8_t  sb_raw[512];
+    int      unsafe_to_write;
     int      dirty;
 } xfs_rw_t;
 
@@ -391,28 +392,38 @@ static int xfs_rw_mount(cowfs_t *fs) {
     x->has_ftype = x->is_v5 || ((ver & 0x8000U) != 0 && (cfs_be32(sb + 200) & 0x200U) != 0);
     memcpy(x->uuid, sb + (x->is_v5 ? 240U : 32U), 16U);
 
-    /* Discover free space start from ABTB/AB3B at block 1 if present */
+    /* Discover free space start from ABTB/AB3B at block 1 if present.
+     * Restrict writes strictly to single-AG v5 Montserrat layouts whose block 1 is a single-level, 1-record AB3B leaf. */
     uint8_t *blk1 = (uint8_t *)malloc(bsize);
     x->alloc_cursor_fsb = 16ULL;
+    x->unsafe_to_write = 1;
     if (blk1 && cowfs_io_read(fs, 1ULL * bsize, bsize, blk1) == 0) {
         uint32_t m = cfs_be32(blk1);
         size_t hdr = (m == XFS_AB3B_MAGIC) ? 56U : ((m == XFS_ABTB_MAGIC) ? 16U : 0U);
-        if (hdr > 0 && cfs_be16(blk1 + 4) == 0 && cfs_be16(blk1 + 6) >= 1U) {
+        uint16_t level = cfs_be16(blk1 + 4);
+        uint16_t numrecs = cfs_be16(blk1 + 6);
+        if (hdr > 0 && level == 0 && numrecs >= 1U) {
             uint32_t fstart = cfs_be32(blk1 + hdr);
             if (fstart >= 4U && fstart < x->agblocks) {
                 x->alloc_cursor_fsb = fstart;
             }
         }
+        if (x->agcount == 1U && x->is_v5 && m == XFS_AB3B_MAGIC && level == 0 && numrecs == 1U) {
+            x->unsafe_to_write = 0;
+        }
     }
     free(blk1);
 
+    if (x->unsafe_to_write) {
+        fs->read_only = 1;
+    }
     fs->priv = x;
     return 0;
 }
 
 static int xfs_rw_sync(cowfs_t *fs) {
     xfs_rw_t *x = (xfs_rw_t *)fs->priv;
-    if (!x || !x->dirty || fs->read_only) return 0;
+    if (!x || !x->dirty || fs->read_only || x->unsafe_to_write) return 0;
 
     cfs_put_be64(x->sb_raw + 128, x->icount);
     cfs_put_be64(x->sb_raw + 136, x->ifree);
@@ -420,22 +431,27 @@ static int xfs_rw_sync(cowfs_t *fs) {
     if (x->is_v5) xfs_stamp_crc(x->sb_raw, 512U, 224U);
     int rc = cowfs_io_write(fs, 0, 512U, x->sb_raw);
 
-    /* Update AB3B/AB3C free-space record in AG 0 if single-AG Montserrat layout */
-    uint8_t *blk1 = (uint8_t *)malloc(x->bsize);
-    if (blk1 && cowfs_io_read(fs, 1ULL * x->bsize, x->bsize, blk1) == 0 &&
-        cfs_be32(blk1) == XFS_AB3B_MAGIC && x->alloc_cursor_fsb <= x->agblocks) {
-        uint32_t rem = (uint32_t)(x->agblocks - x->alloc_cursor_fsb);
-        cfs_put_be32(blk1 + 56, (uint32_t)x->alloc_cursor_fsb);
-        cfs_put_be32(blk1 + 60, rem);
-        xfs_stamp_crc(blk1, x->bsize, 28U);
-        (void)cowfs_io_write(fs, 1ULL * x->bsize, x->bsize, blk1);
+    /* Update AB3B/AB3C free-space record in AG 0 strictly for single-AG Montserrat layout */
+    if (!x->unsafe_to_write) {
+        uint8_t *blk1 = (uint8_t *)malloc(x->bsize);
+        if (blk1 && cowfs_io_read(fs, 1ULL * x->bsize, x->bsize, blk1) == 0 &&
+            cfs_be32(blk1) == XFS_AB3B_MAGIC &&
+            cfs_be16(blk1 + 4) == 0U &&
+            cfs_be16(blk1 + 6) == 1U &&
+            x->alloc_cursor_fsb <= x->agblocks) {
+            uint32_t rem = (uint32_t)(x->agblocks - x->alloc_cursor_fsb);
+            cfs_put_be32(blk1 + 56, (uint32_t)x->alloc_cursor_fsb);
+            cfs_put_be32(blk1 + 60, rem);
+            xfs_stamp_crc(blk1, x->bsize, 28U);
+            (void)cowfs_io_write(fs, 1ULL * x->bsize, x->bsize, blk1);
 
-        cfs_put_be32(blk1 + 0, XFS_AB3C_MAGIC);
-        cfs_put_be64(blk1 + 16, 2ULL * 8ULL);
-        xfs_stamp_crc(blk1, x->bsize, 28U);
-        (void)cowfs_io_write(fs, 2ULL * x->bsize, x->bsize, blk1);
+            cfs_put_be32(blk1 + 0, XFS_AB3C_MAGIC);
+            cfs_put_be64(blk1 + 16, 2ULL * 8ULL);
+            xfs_stamp_crc(blk1, x->bsize, 28U);
+            (void)cowfs_io_write(fs, 2ULL * x->bsize, x->bsize, blk1);
+        }
+        free(blk1);
     }
-    free(blk1);
 
     x->dirty = 0;
     return rc;
@@ -461,6 +477,7 @@ static int xfs_rw_statfs(cowfs_t *fs, uint64_t *total_bytes, uint64_t *free_byte
 
 static int xfs_alloc_blocks(cowfs_t *fs, uint32_t count, uint64_t *out_fsb) {
     xfs_rw_t *x = (xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
     if (x->alloc_cursor_fsb + count > x->agblocks || x->fdblocks < count) return -ENOSPC;
     uint64_t fsb = x->alloc_cursor_fsb;
     x->alloc_cursor_fsb += count;
@@ -478,6 +495,7 @@ static int xfs_alloc_blocks(cowfs_t *fs, uint32_t count, uint64_t *out_fsb) {
 
 static int xfs_alloc_inode(cowfs_t *fs, uint16_t mode, uint64_t *out_ino) {
     xfs_rw_t *x = (xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
     uint8_t *blk3 = (uint8_t *)malloc(x->bsize);
     if (!blk3) return -ENOMEM;
 
@@ -727,6 +745,104 @@ static int xfs_dir_push(xfs_dir_list_t *d, const char *name, uint64_t ino, uint8
     return 0;
 }
 
+static void xfs_parse_dir_extent(
+    cowfs_t *fs,
+    const xfs_rw_t *x,
+    const xfs_bmbt_t *bm,
+    uint64_t leaf_blocks,
+    uint8_t *blk,
+    xfs_dir_list_t *out
+) {
+    if (bm->startoff >= leaf_blocks) return;
+    for (uint64_t b = 0; b < bm->blockcount && bm->startoff + b < leaf_blocks; b++) {
+        uint64_t boff = xfs_fsb_off(x, bm->startblock + b);
+        if (boff == UINT64_MAX || cowfs_io_read(fs, boff, x->bsize, blk) != 0) continue;
+        uint32_t m = cfs_be32(blk);
+        size_t pos = 0, end = x->bsize;
+        int single = 0;
+        if (m == 0x58443242U) { pos = 16U; single = 1; }
+        else if (m == 0x58444233U) { pos = 64U; single = 1; }
+        else if (m == 0x58443244U) { pos = 16U; }
+        else if (m == 0x58444433U) { pos = 64U; }
+        else continue;
+
+        if (single) {
+            uint32_t btc = cfs_be32(blk + x->bsize - 8U);
+            size_t tb = 8U + (size_t)btc * 8U;
+            if (tb < end - pos) end -= tb;
+        }
+        while (pos + 6U <= end) {
+            if (cfs_be16(blk + pos) == 0xFFFFU) {
+                uint16_t fl = cfs_be16(blk + pos + 2U);
+                if (fl < 4U) break;
+                pos += fl;
+                continue;
+            }
+            if (pos + 11U > end) break;
+            uint64_t cino = cfs_be64(blk + pos);
+            uint8_t nl = blk[pos + 8U];
+            size_t rlen = 8U + 1U + nl + (x->has_ftype ? 1U : 0U) + 2U;
+            size_t elen = (rlen + 7U) & ~(size_t)7U;
+            if (nl == 0 || pos + elen > end) break;
+            char nm[256];
+            memcpy(nm, blk + pos + 9U, nl);
+            nm[nl] = '\0';
+            uint8_t ft = x->has_ftype ? blk[pos + 9U + nl] : 1U;
+            if (strcmp(nm, "..") == 0) out->parent_ino = cino;
+            else (void)xfs_dir_push(out, nm, cino, ft);
+            pos += elen;
+        }
+    }
+}
+
+static int xfs_dir_read_bmbt_block(
+    cowfs_t *fs,
+    const xfs_rw_t *x,
+    uint64_t fsb,
+    int depth,
+    uint64_t leaf_blocks,
+    uint8_t *dir_blk,
+    xfs_dir_list_t *out
+) {
+    if (depth > 8) return -EIO;
+    uint64_t byte_off = xfs_fsb_off(x, fsb);
+    if (byte_off == UINT64_MAX) return -EIO;
+
+    uint8_t *blk = (uint8_t *)malloc(x->bsize);
+    if (!blk) return -ENOMEM;
+    int rc = cowfs_io_read(fs, byte_off, x->bsize, blk);
+    if (rc != 0) { free(blk); return rc; }
+
+    uint32_t magic = cfs_be32(blk + 0);
+    size_t hdr_sz = (magic == 0x424D4133U) ? 72U : ((magic == 0x424D4150U) ? 24U : 0U);
+    if (hdr_sz == 0) { free(blk); return -EIO; }
+
+    uint16_t level = cfs_be16(blk + 4);
+    uint16_t numrecs = cfs_be16(blk + 6);
+    if (level == 0) {
+        size_t max_recs = (x->bsize - hdr_sz) / 16U;
+        if (numrecs > max_recs) numrecs = (uint16_t)max_recs;
+        for (uint16_t i = 0; i < numrecs; i++) {
+            xfs_bmbt_t bm;
+            xfs_unpack_bmbt(blk + hdr_sz + (size_t)i * 16U, &bm);
+            if (bm.startoff >= leaf_blocks) break;
+            xfs_parse_dir_extent(fs, x, &bm, leaf_blocks, dir_blk, out);
+        }
+    } else {
+        size_t max_ptrs = (x->bsize - hdr_sz) / 16U;
+        if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
+        size_t ptr_base = hdr_sz + max_ptrs * 8U;
+        for (uint16_t i = 0; i < numrecs; i++) {
+            uint64_t k = cfs_be64(blk + hdr_sz + (size_t)i * 8U);
+            if (k >= leaf_blocks) break;
+            uint64_t child_fsb = cfs_be64(blk + ptr_base + (size_t)i * 8U);
+            (void)xfs_dir_read_bmbt_block(fs, x, child_fsb, depth + 1, leaf_blocks, dir_blk, out);
+        }
+    }
+    free(blk);
+    return 0;
+}
+
 static int xfs_load_dir_entries(cowfs_t *fs, uint64_t dir_ino, xfs_dir_list_t *out) {
     const xfs_rw_t *x = (const xfs_rw_t *)fs->priv;
     memset(out, 0, sizeof(*out));
@@ -781,46 +897,23 @@ static int xfs_load_dir_entries(cowfs_t *fs, uint64_t dir_ino, xfs_dir_list_t *o
         for (uint32_t e = 0; e < nexts; e++) {
             xfs_bmbt_t bm;
             xfs_unpack_bmbt(fork + (size_t)e * 16U, &bm);
-            if (bm.startoff >= leaf_blocks) continue;
-            for (uint64_t b = 0; b < bm.blockcount && bm.startoff + b < leaf_blocks; b++) {
-                uint64_t boff = xfs_fsb_off(x, bm.startblock + b);
-                if (boff == UINT64_MAX || cowfs_io_read(fs, boff, x->bsize, blk) != 0) continue;
-                uint32_t m = cfs_be32(blk);
-                size_t pos = 0, end = x->bsize;
-                int single = 0;
-                if (m == 0x58443242U) { pos = 16U; single = 1; }
-                else if (m == 0x58444233U) { pos = 64U; single = 1; }
-                else if (m == 0x58443244U) { pos = 16U; }
-                else if (m == 0x58444433U) { pos = 64U; }
-                else continue;
+            xfs_parse_dir_extent(fs, x, &bm, leaf_blocks, blk, out);
+        }
+        free(blk);
+    } else if (fmt == XFS_FMT_BTREE && fork_cap >= 4U) {
+        uint64_t leaf_blocks = (32ULL << 30) >> x->blocklog;
+        uint8_t *blk = (uint8_t *)malloc(x->bsize);
+        if (!blk) return -ENOMEM;
 
-                if (single) {
-                    uint32_t btc = cfs_be32(blk + x->bsize - 8U);
-                    size_t tb = 8U + (size_t)btc * 8U;
-                    if (tb < end - pos) end -= tb;
-                }
-                while (pos + 6U <= end) {
-                    if (cfs_be16(blk + pos) == 0xFFFFU) {
-                        uint16_t fl = cfs_be16(blk + pos + 2U);
-                        if (fl < 4U) break;
-                        pos += fl;
-                        continue;
-                    }
-                    if (pos + 11U > end) break;
-                    uint64_t cino = cfs_be64(blk + pos);
-                    uint8_t nl = blk[pos + 8U];
-                    size_t rlen = 8U + 1U + nl + (x->has_ftype ? 1U : 0U) + 2U;
-                    size_t elen = (rlen + 7U) & ~(size_t)7U;
-                    if (nl == 0 || pos + elen > end) break;
-                    char nm[256];
-                    memcpy(nm, blk + pos + 9U, nl);
-                    nm[nl] = '\0';
-                    uint8_t ft = x->has_ftype ? blk[pos + 9U + nl] : 1U;
-                    if (strcmp(nm, "..") == 0) out->parent_ino = cino;
-                    else (void)xfs_dir_push(out, nm, cino, ft);
-                    pos += elen;
-                }
-            }
+        uint16_t numrecs = cfs_be16(fork + 2U);
+        size_t max_ptrs = (fork_cap - 4U) / 16U;
+        if (numrecs > max_ptrs) numrecs = (uint16_t)max_ptrs;
+        size_t ptr_base = 4U + max_ptrs * 8U;
+        for (uint16_t i = 0; i < numrecs; i++) {
+            uint64_t k = cfs_be64(fork + 4U + (size_t)i * 8U);
+            if (k >= leaf_blocks) break;
+            uint64_t child_fsb = cfs_be64(fork + ptr_base + (size_t)i * 8U);
+            (void)xfs_dir_read_bmbt_block(fs, x, child_fsb, 1, leaf_blocks, blk, out);
         }
         free(blk);
     }
@@ -1132,11 +1225,14 @@ static int xfs_rw_read(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length
 
 static int xfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *out_written) {
     xfs_rw_t *x = (xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
+    if (offset > UINT64_MAX - (uint64_t)length) return -EFBIG;
     uint8_t di[2048];
     size_t fork_off = 0, fork_cap = 0;
     int rc = xfs_read_dinode(fs, ino, di, &fork_off, &fork_cap);
     if (rc != 0) return rc;
     if ((cfs_be16(di + 2) & S_IFMT) != S_IFREG) return -EINVAL;
+    if (di[5] != XFS_FMT_EXTENTS) return -ENOTSUP;
     if (length == 0) { *out_written = 0; return 0; }
 
     uint8_t *fork = di + fork_off;
@@ -1191,7 +1287,9 @@ static int xfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
             }
         }
 
-        rc = cowfs_io_write(fs, xfs_fsb_off(x, target_fsb) + boff, chunk, src + done);
+        uint64_t disk_off = xfs_fsb_off(x, target_fsb);
+        if (disk_off == UINT64_MAX) return -EIO;
+        rc = cowfs_io_write(fs, disk_off + boff, chunk, src + done);
         if (rc != 0) return rc;
         done += chunk;
     }
@@ -1209,6 +1307,8 @@ static int xfs_rw_write(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t lengt
 }
 
 static int xfs_create_common(cowfs_t *fs, uint64_t dir_ino, const char *name, uint16_t full_mode, const char *sym_target, uint64_t *out_ino) {
+    const xfs_rw_t *x = (const xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
     if (!name || name[0] == '\0' || strlen(name) > 255U) return -EINVAL;
     uint64_t existing = 0;
     if (xfs_rw_lookup(fs, dir_ino, name, &existing) == 0) return -EEXIST;
@@ -1258,6 +1358,8 @@ static int xfs_rw_symlink(cowfs_t *fs, uint64_t dir_ino, const char *name, const
 }
 
 static int xfs_remove_common(cowfs_t *fs, uint64_t dir_ino, const char *name, int want_dir) {
+    const xfs_rw_t *x = (const xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
     xfs_dir_list_t dl;
     int rc = xfs_load_dir_entries(fs, dir_ino, &dl);
     if (rc != 0) return rc;
@@ -1306,6 +1408,8 @@ static int xfs_rw_rmdir(cowfs_t *fs, uint64_t dir_ino, const char *name) {
 }
 
 static int xfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, uint64_t new_dir, const char *new_name) {
+    const xfs_rw_t *x = (const xfs_rw_t *)fs->priv;
+    if (x->unsafe_to_write) return -EROFS;
     xfs_dir_list_t odl;
     int rc = xfs_load_dir_entries(fs, old_dir, &odl);
     if (rc != 0) return rc;
@@ -1390,6 +1494,7 @@ static int xfs_rw_rename(cowfs_t *fs, uint64_t old_dir, const char *old_name, ui
 }
 
 static int xfs_rw_readlink(cowfs_t *fs, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len) {
+    if (!buffer || buffer_cap == 0) return -EINVAL;
     size_t got = 0;
     int rc = xfs_rw_read(fs, ino, 0, buffer_cap - 1U, buffer, &got);
     if (rc != 0) return rc;

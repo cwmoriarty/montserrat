@@ -133,72 +133,118 @@ static int af_split(const uint8_t *src, uint8_t *dst, size_t blocksize, uint32_t
     return 0;
 }
 
-/* IEEE P1619 AES-XTS-Plain64 sector encryption/decryption using pre-initialized cryptors.
- * Supports in-place operation (in == out) and executes a single full-sector AES-ECB
- * CCCryptorUpdate call instead of 32..256 tiny 16-byte calls.
+/* IEEE P1619 AES-XTS-Plain64 batched multi-sector encryption/decryption.
+ * Supports in-place operation (in == out), chunks memory to at most 1 MiB per batch,
+ * encrypts all sector tweaks in a single CCCryptorUpdate call, and uses 64-bit
+ * GF(2^128) doubling and XORs.
  */
-static int aes_xts_crypt_sector(
+static inline void xts_gf128_mul_alpha(uint64_t *lo, uint64_t *hi) {
+    uint64_t carry_hi = (*hi >> 63) & 1ULL;
+    uint64_t carry_lo = (*lo >> 63) & 1ULL;
+    *hi = (*hi << 1) | carry_lo;
+    *lo = (*lo << 1) ^ (carry_hi ? 0x87ULL : 0ULL);
+}
+
+static int aes_xts_crypt_sectors(
     CCCryptorRef tweak_enc,
     CCCryptorRef data_cryptor,
-    uint64_t sector_num,
+    uint64_t start_sector_iv,
+    uint64_t iv_step,
     size_t sector_size,
+    size_t sec_count,
     const uint8_t *in,
     uint8_t *out
 ) {
     if (!tweak_enc || !data_cryptor || (sector_size % 16U) != 0 || sector_size == 0) {
         return -EINVAL;
     }
+    if (sec_count == 0) return 0;
 
-    uint8_t tweak[16];
-    memset(tweak, 0, sizeof(tweak));
-    cfs_put_le64(tweak, sector_num);
+    size_t max_batch_secs = (1024U * 1024U) / sector_size;
+    if (max_batch_secs == 0) max_batch_secs = 1U;
 
-    size_t moved = 0;
-    CCCryptorStatus st = CCCryptorUpdate(tweak_enc, tweak, 16U, tweak, 16U, &moved);
-    if (st != kCCSuccess || moved != 16U) {
-        cowfs_secure_zero(tweak, sizeof(tweak));
-        return -EIO;
-    }
+    uint8_t stack_ivs[4096];
+    uint8_t stack_tweaks[8192];
 
-    uint8_t stack_tweaks[4096];
-    uint8_t *tweaks = (sector_size <= sizeof(stack_tweaks)) ? stack_tweaks : (uint8_t *)malloc(sector_size);
-    if (!tweaks) {
-        cowfs_secure_zero(tweak, sizeof(tweak));
-        return -ENOMEM;
-    }
+    size_t offset_sec = 0;
+    while (offset_sec < sec_count) {
+        size_t batch_secs = sec_count - offset_sec;
+        if (batch_secs > max_batch_secs) batch_secs = max_batch_secs;
+        size_t iv_bytes = batch_secs * 16U;
+        size_t batch_bytes = batch_secs * sector_size;
 
-    size_t blocks = sector_size / 16U;
-    for (size_t j = 0; j < blocks; j++) {
-        uint8_t *tw = tweaks + j * 16U;
-        const uint8_t *src = in + j * 16U;
-        uint8_t *dst = out + j * 16U;
-        memcpy(tw, tweak, 16U);
-        for (size_t i = 0; i < 16U; i++) {
-            dst[i] = src[i] ^ tw[i];
+        uint8_t *ivs = (iv_bytes <= sizeof(stack_ivs)) ? stack_ivs : (uint8_t *)malloc(iv_bytes);
+        uint8_t *tweaks = (batch_bytes <= sizeof(stack_tweaks)) ? stack_tweaks : (uint8_t *)malloc(batch_bytes);
+        if (!ivs || !tweaks) {
+            if (ivs && ivs != stack_ivs) free(ivs);
+            if (tweaks && tweaks != stack_tweaks) free(tweaks);
+            return -ENOMEM;
         }
-        uint8_t carry = (uint8_t)((tweak[15] >> 7) & 1U);
-        for (int i = 15; i > 0; i--) {
-            tweak[i] = (uint8_t)((tweak[i] << 1) | (tweak[i - 1] >> 7));
-        }
-        tweak[0] = (uint8_t)((tweak[0] << 1) ^ (carry ? 0x87U : 0x00U));
-    }
 
-    moved = 0;
-    st = CCCryptorUpdate(data_cryptor, out, sector_size, out, sector_size, &moved);
-    if (st != kCCSuccess || moved != sector_size) {
-        cowfs_secure_zero(tweak, sizeof(tweak));
-        cowfs_secure_zero(tweaks, sector_size);
+        memset(ivs, 0, iv_bytes);
+        for (size_t s = 0; s < batch_secs; s++) {
+            cfs_put_le64(ivs + s * 16U, start_sector_iv + (uint64_t)(offset_sec + s) * iv_step);
+        }
+
+        size_t moved = 0;
+        CCCryptorStatus st = CCCryptorUpdate(tweak_enc, ivs, iv_bytes, ivs, iv_bytes, &moved);
+        if (st != kCCSuccess || moved != iv_bytes) {
+            cowfs_secure_zero(ivs, iv_bytes);
+            if (ivs != stack_ivs) free(ivs);
+            if (tweaks != stack_tweaks) free(tweaks);
+            return -EIO;
+        }
+
+        const uint8_t *bin = in + offset_sec * sector_size;
+        uint8_t *bout = out + offset_sec * sector_size;
+        size_t blocks_per_sec = sector_size / 16U;
+
+        for (size_t s = 0; s < batch_secs; s++) {
+            uint64_t t_lo = 0, t_hi = 0;
+            memcpy(&t_lo, ivs + s * 16U, 8U);
+            memcpy(&t_hi, ivs + s * 16U + 8U, 8U);
+
+            size_t base = s * sector_size;
+            for (size_t j = 0; j < blocks_per_sec; j++) {
+                size_t boff = base + j * 16U;
+                uint64_t v_lo = 0, v_hi = 0;
+                memcpy(&v_lo, bin + boff, 8U);
+                memcpy(&v_hi, bin + boff + 8U, 8U);
+                memcpy(tweaks + boff, &t_lo, 8U);
+                memcpy(tweaks + boff + 8U, &t_hi, 8U);
+                v_lo ^= t_lo;
+                v_hi ^= t_hi;
+                memcpy(bout + boff, &v_lo, 8U);
+                memcpy(bout + boff + 8U, &v_hi, 8U);
+                xts_gf128_mul_alpha(&t_lo, &t_hi);
+            }
+        }
+
+        moved = 0;
+        st = CCCryptorUpdate(data_cryptor, bout, batch_bytes, bout, batch_bytes, &moved);
+        if (st != kCCSuccess || moved != batch_bytes) {
+            cowfs_secure_zero(ivs, iv_bytes);
+            cowfs_secure_zero(tweaks, batch_bytes);
+            if (ivs != stack_ivs) free(ivs);
+            if (tweaks != stack_tweaks) free(tweaks);
+            return -EIO;
+        }
+
+        size_t qwords = batch_bytes / 8U;
+        for (size_t q = 0; q < qwords; q++) {
+            uint64_t o = 0, tw = 0;
+            memcpy(&o, bout + q * 8U, 8U);
+            memcpy(&tw, tweaks + q * 8U, 8U);
+            o ^= tw;
+            memcpy(bout + q * 8U, &o, 8U);
+        }
+
+        cowfs_secure_zero(ivs, iv_bytes);
+        cowfs_secure_zero(tweaks, batch_bytes);
+        if (ivs != stack_ivs) free(ivs);
         if (tweaks != stack_tweaks) free(tweaks);
-        return -EIO;
+        offset_sec += batch_secs;
     }
-
-    for (size_t i = 0; i < sector_size; i++) {
-        out[i] ^= tweaks[i];
-    }
-
-    cowfs_secure_zero(tweak, sizeof(tweak));
-    cowfs_secure_zero(tweaks, sector_size);
-    if (tweaks != stack_tweaks) free(tweaks);
     return 0;
 }
 
@@ -232,19 +278,16 @@ static int aes_xts_crypt_span(
         return -EIO;
     }
 
-    int rc = 0;
-    size_t sectors = total_bytes / sector_size;
-    for (size_t s = 0; s < sectors; s++) {
-        rc = aes_xts_crypt_sector(
-            tweak_enc,
-            data_cryptor,
-            start_sector_iv + (uint64_t)s,
-            sector_size,
-            in + s * sector_size,
-            out + s * sector_size
-        );
-        if (rc != 0) break;
-    }
+    int rc = aes_xts_crypt_sectors(
+        tweak_enc,
+        data_cryptor,
+        start_sector_iv,
+        1ULL,
+        sector_size,
+        total_bytes / sector_size,
+        in,
+        out
+    );
 
     CCCryptorRelease(data_cryptor);
     CCCryptorRelease(tweak_enc);
@@ -777,6 +820,29 @@ static int unlock_luks1(int fd, uint32_t align, const cowfs_luks_info_t *info, c
     return -EACCES;
 }
 
+static int json_array_contains_str(const char *arr_start, const char *end, const char *needle) {
+    if (!arr_start || arr_start >= end || *arr_start != '[') return 0;
+    const char *p = arr_start + 1;
+    while (p < end && *p != ']') {
+        while (p < end && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (p >= end || *p == ']') break;
+        if (*p == '"') {
+            p++;
+            const char *s = p;
+            while (p < end && *p != '"') {
+                if (*p == '\\' && p + 1 < end) p++;
+                p++;
+            }
+            size_t len = (size_t)(p - s);
+            if (len == strlen(needle) && memcmp(s, needle, len) == 0) return 1;
+            if (p < end && *p == '"') p++;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
 static int unlock_luks2(int fd, uint32_t align, const cowfs_luks_info_t *info, const char *json_str, const char *passphrase, uint8_t *out_master_key, uint64_t *out_iv_offset) {
     if (!json_str) return -EINVAL;
     *out_iv_offset = 0;
@@ -793,31 +859,51 @@ static int unlock_luks2(int fd, uint32_t align, const cowfs_luks_info_t *info, c
         }
     }
 
-    /* Parse digest 0 */
+    /* Parse all present digests "0".."7" */
+    typedef struct {
+        char        hash[32];
+        uint64_t    iters;
+        uint8_t     salt[64];
+        size_t      salt_len;
+        uint8_t     expected[64];
+        size_t      expected_len;
+        const char *ks_arr;
+        const char *dig_end;
+    } luks2_digest_t;
+
     const char *digs = json_find_key_in_range(json_str, jend, "digests");
     const char *digs_end = digs ? json_matching_brace(digs, jend) : NULL;
-    const char *dig0 = digs ? json_find_key_in_range(digs, digs_end, "0") : NULL;
-    const char *dig0_end = dig0 ? json_matching_brace(dig0, digs_end) : NULL;
-    if (!dig0 || !dig0_end) return -EINVAL;
+    if (!digs || !digs_end) return -EINVAL;
 
-    char dig_hash[32] = "sha256", dig_salt_b64[128] = "", dig_val_b64[128] = "";
-    uint64_t dig_iters = 0;
-    if (json_get_str(dig0, dig0_end, "hash", dig_hash, sizeof(dig_hash)) != 0 ||
-        json_get_u64(dig0, dig0_end, "iterations", &dig_iters) != 0 ||
-        json_get_str(dig0, dig0_end, "salt", dig_salt_b64, sizeof(dig_salt_b64)) != 0 ||
-        json_get_str(dig0, dig0_end, "digest", dig_val_b64, sizeof(dig_val_b64)) != 0) {
-        return -ENOTSUP;
+    luks2_digest_t parsed_digs[8];
+    size_t dig_count = 0;
+    for (int d = 0; d < 8; d++) {
+        char dname[8];
+        snprintf(dname, sizeof(dname), "%d", d);
+        const char *dg = json_find_key_in_range(digs, digs_end, dname);
+        const char *dg_end = dg ? json_matching_brace(dg, digs_end) : NULL;
+        if (!dg || !dg_end) continue;
+
+        luks2_digest_t entry;
+        memset(&entry, 0, sizeof(entry));
+        char dig_salt_b64[128] = "", dig_val_b64[128] = "";
+        if (json_get_str(dg, dg_end, "hash", entry.hash, sizeof(entry.hash)) != 0 ||
+            json_get_u64(dg, dg_end, "iterations", &entry.iters) != 0 ||
+            json_get_str(dg, dg_end, "salt", dig_salt_b64, sizeof(dig_salt_b64)) != 0 ||
+            json_get_str(dg, dg_end, "digest", dig_val_b64, sizeof(dig_val_b64)) != 0) {
+            continue;
+        }
+        if (entry.iters == 0 || entry.iters > (uint64_t)COWFS_PBKDF2_MAX_ITERATIONS) continue;
+        if (b64_decode(dig_salt_b64, strlen(dig_salt_b64), entry.salt, sizeof(entry.salt), &entry.salt_len) != 0 ||
+            b64_decode(dig_val_b64, strlen(dig_val_b64), entry.expected, sizeof(entry.expected), &entry.expected_len) != 0 ||
+            entry.expected_len == 0) {
+            continue;
+        }
+        entry.ks_arr = json_find_key_in_range(dg, dg_end, "keyslots");
+        entry.dig_end = dg_end;
+        parsed_digs[dig_count++] = entry;
     }
-    if (dig_iters == 0 || dig_iters > (uint64_t)COWFS_PBKDF2_MAX_ITERATIONS) {
-        return -EINVAL;
-    }
-    uint8_t dig_salt[64], dig_expected[64];
-    size_t dig_salt_len = 0, dig_expected_len = 0;
-    if (b64_decode(dig_salt_b64, strlen(dig_salt_b64), dig_salt, sizeof(dig_salt), &dig_salt_len) != 0 ||
-        b64_decode(dig_val_b64, strlen(dig_val_b64), dig_expected, sizeof(dig_expected), &dig_expected_len) != 0 ||
-        dig_expected_len == 0) {
-        return -EINVAL;
-    }
+    if (dig_count == 0) return -ENOTSUP;
 
     const char *kslots = json_find_key_in_range(json_str, jend, "keyslots");
     const char *kslots_end = kslots ? json_matching_brace(kslots, jend) : NULL;
@@ -909,16 +995,37 @@ static int unlock_luks2(int fd, uint32_t align, const cowfs_luks_info_t *info, c
                 );
             if (kdf_rc == 0 &&
                 aes_xts_crypt_span(0, slot_key, (size_t)area_key_size, 0ULL, 512U, af_cipher, af_plain, af_alloc) == 0 &&
-                af_merge(af_plain, candidate_mk, info->key_bytes, (uint32_t)stripes, parse_hash_spec(af_hash)) == 0 &&
-                pbkdf2_derive((const char *)candidate_mk, info->key_bytes, dig_salt, dig_salt_len, parse_hash_spec(dig_hash), (uint32_t)dig_iters, check_dig, dig_expected_len) == 0 &&
-                memcmp(check_dig, dig_expected, dig_expected_len) == 0) {
-                memcpy(out_master_key, candidate_mk, info->key_bytes);
-                cowfs_secure_zero(slot_key, sizeof(slot_key));
-                cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
-                cowfs_secure_zero(af_plain, af_alloc);
-                free(af_cipher);
-                free(af_plain);
-                return 0;
+                af_merge(af_plain, candidate_mk, info->key_bytes, (uint32_t)stripes, parse_hash_spec(af_hash)) == 0) {
+                int matched = 0;
+                int tried_scoped = 0;
+                for (size_t d = 0; d < dig_count; d++) {
+                    if (parsed_digs[d].ks_arr && json_array_contains_str(parsed_digs[d].ks_arr, parsed_digs[d].dig_end, kname)) {
+                        tried_scoped = 1;
+                        if (pbkdf2_derive((const char *)candidate_mk, info->key_bytes, parsed_digs[d].salt, parsed_digs[d].salt_len, parse_hash_spec(parsed_digs[d].hash), (uint32_t)parsed_digs[d].iters, check_dig, parsed_digs[d].expected_len) == 0 &&
+                            memcmp(check_dig, parsed_digs[d].expected, parsed_digs[d].expected_len) == 0) {
+                            matched = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!tried_scoped) {
+                    for (size_t d = 0; d < dig_count; d++) {
+                        if (pbkdf2_derive((const char *)candidate_mk, info->key_bytes, parsed_digs[d].salt, parsed_digs[d].salt_len, parse_hash_spec(parsed_digs[d].hash), (uint32_t)parsed_digs[d].iters, check_dig, parsed_digs[d].expected_len) == 0 &&
+                            memcmp(check_dig, parsed_digs[d].expected, parsed_digs[d].expected_len) == 0) {
+                            matched = 1;
+                            break;
+                        }
+                    }
+                }
+                if (matched) {
+                    memcpy(out_master_key, candidate_mk, info->key_bytes);
+                    cowfs_secure_zero(slot_key, sizeof(slot_key));
+                    cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
+                    cowfs_secure_zero(af_plain, af_alloc);
+                    free(af_cipher);
+                    free(af_plain);
+                    return 0;
+                }
             }
             cowfs_secure_zero(slot_key, sizeof(slot_key));
             cowfs_secure_zero(candidate_mk, sizeof(candidate_mk));
@@ -1089,11 +1196,16 @@ int cowfs_luks_pread(cowfs_luks_t *ctx, uint64_t offset, size_t length, void *bu
     if (rc == 0) {
         uint64_t iv_mul = (ctx->info.version == 1) ? (ssz / 512U) : 1ULL;
         pthread_mutex_lock(&ctx->lock);
-        for (size_t s = 0; s < sec_count; s++) {
-            uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-            rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_dec, sec_iv, ssz, buf + s * ssz, buf + s * ssz);
-            if (rc != 0) break;
-        }
+        rc = aes_xts_crypt_sectors(
+            ctx->tweak_enc,
+            ctx->data_dec,
+            ctx->iv_offset + first_sec * iv_mul,
+            iv_mul,
+            ssz,
+            sec_count,
+            buf,
+            buf
+        );
         pthread_mutex_unlock(&ctx->lock);
     }
 
@@ -1132,11 +1244,16 @@ int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const v
         /* Aligned write: encrypt in-memory under lock, write to disk outside lock */
         memcpy(buf, buffer, length);
         pthread_mutex_lock(&ctx->lock);
-        for (size_t s = 0; s < sec_count; s++) {
-            uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-            rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_enc, sec_iv, ssz, buf + s * ssz, buf + s * ssz);
-            if (rc != 0) break;
-        }
+        rc = aes_xts_crypt_sectors(
+            ctx->tweak_enc,
+            ctx->data_enc,
+            ctx->iv_offset + first_sec * iv_mul,
+            iv_mul,
+            ssz,
+            sec_count,
+            buf,
+            buf
+        );
         pthread_mutex_unlock(&ctx->lock);
         if (rc == 0) {
             rc = raw_pwrite_aligned(ctx->fb.fd, ctx->fb.align, phys_off, span_bytes, buf);
@@ -1146,19 +1263,29 @@ int cowfs_luks_pwrite(cowfs_luks_t *ctx, uint64_t offset, size_t length, const v
         pthread_mutex_lock(&ctx->lock);
         rc = raw_pread_aligned(ctx->fb.fd, ctx->fb.align, phys_off, span_bytes, buf);
         if (rc == 0) {
-            for (size_t s = 0; s < sec_count; s++) {
-                uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-                rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_dec, sec_iv, ssz, buf + s * ssz, buf + s * ssz);
-                if (rc != 0) break;
-            }
+            rc = aes_xts_crypt_sectors(
+                ctx->tweak_enc,
+                ctx->data_dec,
+                ctx->iv_offset + first_sec * iv_mul,
+                iv_mul,
+                ssz,
+                sec_count,
+                buf,
+                buf
+            );
         }
         if (rc == 0) {
             memcpy(buf + (size_t)(offset - first_sec * (uint64_t)ssz), buffer, length);
-            for (size_t s = 0; s < sec_count; s++) {
-                uint64_t sec_iv = ctx->iv_offset + (first_sec + (uint64_t)s) * iv_mul;
-                rc = aes_xts_crypt_sector(ctx->tweak_enc, ctx->data_enc, sec_iv, ssz, buf + s * ssz, buf + s * ssz);
-                if (rc != 0) break;
-            }
+            rc = aes_xts_crypt_sectors(
+                ctx->tweak_enc,
+                ctx->data_enc,
+                ctx->iv_offset + first_sec * iv_mul,
+                iv_mul,
+                ssz,
+                sec_count,
+                buf,
+                buf
+            );
             if (rc == 0) {
                 rc = raw_pwrite_aligned(ctx->fb.fd, ctx->fb.align, phys_off, span_bytes, buf);
             }
