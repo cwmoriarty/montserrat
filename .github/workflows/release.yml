@@ -11,13 +11,19 @@ permissions:
 jobs:
   release:
     name: Package and Publish Release
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
+        run: |
+          if [ -d /Applications/Xcode_16.0.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
+          else
+            xcode-select -p
+            xcodebuild -version
+          fi
 
       - name: Cache Filesystem Engines
         uses: actions/cache@v4
