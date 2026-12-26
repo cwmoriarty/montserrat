@@ -117,6 +117,3 @@ montserrat engines
 - Montserrat Swift codebase, [legacyfs](https://github.com/cwmoriarty/legacyfs), and [apple-explorer](https://github.com/cwmoriarty/apple-explorer): MIT License.
 - Engine utilities (`e2fsprogs`, `ntfs-3g`) and optional recovery tool ([TestDisk-NG](https://github.com/cwmoriarty/TestDisk-NG)): GNU General Public License (GPL-2.0).
 - FUSE-T: Free for non-commercial use.
-
-> [!NOTE]
-> *All product names, trademarks, and registered trademarks (such as DiskInternals® or Paragon®) are property of their respective owners. Reference to them does not imply endorsement or affiliation.*

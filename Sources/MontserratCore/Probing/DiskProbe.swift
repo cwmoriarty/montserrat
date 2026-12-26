@@ -2,6 +2,13 @@ import Foundation
 #if canImport(Darwin)
 import Darwin
 #endif
+#if canImport(IOKit)
+import IOKit
+import IOKit.storage
+#endif
+#if canImport(DiskArbitration)
+import DiskArbitration
+#endif
 
 public enum DiskProbe {
     /// Normalizes a device string (e.g. "/dev/rdisk4s1" or "/dev/disk4s1") into a bare BSD name ("disk4s1")
@@ -95,8 +102,67 @@ public enum DiskProbe {
         return "disk\(digits)"
     }
 
-    /// Lists all disks currently connected to the system
+    /// Lists all disks currently connected to the system using native IOKit + DiskArbitration
+    /// (zero subprocess spawns; falls back to diskutil only if native APIs are unavailable).
     public static func listDisks(includeInternal: Bool = false) -> [DiskInfo] {
+        let activeRecords = MountManager.shared.allRecordedMounts()
+        let activeSysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+
+        #if canImport(IOKit) && canImport(DiskArbitration)
+        if let mediaMap = nativeMediaDescriptions() {
+            var wholeDisks: [(bsdName: String, desc: [String: Any])] = []
+            var partitionsByWhole: [String: [String]] = [:]
+
+            for (bsdName, desc) in mediaMap {
+                let isWhole = (desc[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? false
+                if isWhole {
+                    wholeDisks.append((bsdName, desc))
+                } else {
+                    let parentWhole = nativeParentWholeBSDName(bsdName: bsdName, desc: desc)
+                    partitionsByWhole[parentWhole, default: []].append(bsdName)
+                }
+            }
+
+            wholeDisks.sort {
+                $0.bsdName.localizedStandardCompare($1.bsdName) == .orderedAscending
+            }
+
+            var results: [DiskInfo] = []
+            for entry in wholeDisks {
+                let childParts = (partitionsByWhole[entry.bsdName] ?? []).sorted {
+                    $0.localizedStandardCompare($1) == .orderedAscending
+                }
+                guard let diskInfo = buildDiskInfoFromDA(
+                    bsdName: entry.bsdName,
+                    desc: entry.desc,
+                    includeVolumes: true,
+                    childPartitionIDs: childParts,
+                    mediaMap: mediaMap,
+                    activeRecords: activeRecords,
+                    activeSysMounts: activeSysMounts
+                ) else { continue }
+
+                if !includeInternal && diskInfo.isInternal {
+                    continue
+                }
+                results.append(diskInfo)
+            }
+            return results
+        }
+        #endif
+
+        return listDisksViaDiskutil(
+            includeInternal: includeInternal,
+            activeRecords: activeRecords,
+            activeSysMounts: activeSysMounts
+        )
+    }
+
+    private static func listDisksViaDiskutil(
+        includeInternal: Bool,
+        activeRecords: [MountRecord],
+        activeSysMounts: Set<String>
+    ) -> [DiskInfo] {
         let listArgs = includeInternal ? ["list", "-plist"] : ["list", "-plist", "external"]
         guard let listOutput = try? CommandRunner.run("/usr/sbin/diskutil", arguments: listArgs),
               listOutput.isSuccess,
@@ -105,9 +171,6 @@ public enum DiskProbe {
               let allDisks = plist["AllDisksAndPartitions"] as? [[String: Any]] else {
             return []
         }
-
-        let activeRecords = MountManager.shared.allRecordedMounts()
-        let activeSysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
 
         var results: [DiskInfo] = []
 
@@ -121,7 +184,7 @@ public enum DiskProbe {
                     }
                 }
             }
-            guard let diskInfo = inspectDisk(
+            guard let diskInfo = inspectDiskViaDiskutil(
                 bsdName: bsdName,
                 includeVolumes: true,
                 prefetchedPartitionIDs: prefetchedPartitions,
@@ -140,8 +203,43 @@ public enum DiskProbe {
 
     /// Inspects a specific disk or partition BSD name (e.g. "disk4" or "disk4s2")
     public static func inspectDisk(bsdName: String, includeVolumes: Bool = true) -> DiskInfo? {
-        return inspectDisk(
-            bsdName: bsdName,
+        let cleanBsd = cleanBSDName(bsdName)
+        guard !cleanBsd.isEmpty else { return nil }
+
+        #if canImport(IOKit) && canImport(DiskArbitration)
+        if let desc = nativeDescription(for: cleanBsd) {
+            let mediaMap = includeVolumes ? nativeMediaDescriptions() : nil
+            let childParts: [String]
+            if includeVolumes, let mediaMap {
+                let isWhole = (desc[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? true
+                if isWhole {
+                    childParts = mediaMap.compactMap { (name, d) -> String? in
+                        let whole = (d[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? false
+                        guard !whole else { return nil }
+                        return nativeParentWholeBSDName(bsdName: name, desc: d) == cleanBsd ? name : nil
+                    }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                } else {
+                    childParts = []
+                }
+            } else {
+                childParts = []
+            }
+            if let diskInfo = buildDiskInfoFromDA(
+                bsdName: cleanBsd,
+                desc: desc,
+                includeVolumes: includeVolumes,
+                childPartitionIDs: childParts,
+                mediaMap: mediaMap,
+                activeRecords: nil,
+                activeSysMounts: nil
+            ) {
+                return diskInfo
+            }
+        }
+        #endif
+
+        return inspectDiskViaDiskutil(
+            bsdName: cleanBsd,
             includeVolumes: includeVolumes,
             prefetchedPartitionIDs: nil,
             activeRecords: nil,
@@ -149,7 +247,280 @@ public enum DiskProbe {
         )
     }
 
-    private static func inspectDisk(
+    #if canImport(IOKit) && canImport(DiskArbitration)
+    private static func nativeParentWholeBSDName(bsdName: String, desc: [String: Any]) -> String {
+        if let unit = (desc[kDADiskDescriptionMediaBSDUnitKey as String] as? NSNumber)?.intValue, unit >= 0 {
+            return "disk\(unit)"
+        }
+        return extractWholeDiskBSDName(bsdName)
+    }
+
+    private static func extractCFUUIDString(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if let s = value as? String {
+            return s.isEmpty ? nil : s
+        }
+        let cf = value as CFTypeRef
+        if CFGetTypeID(cf) == CFUUIDGetTypeID() {
+            let uuid = unsafeBitCast(cf, to: CFUUID.self)
+            return CFUUIDCreateString(kCFAllocatorDefault, uuid) as String?
+        }
+        return nil
+    }
+
+    private static func nativeDescription(for bsdName: String) -> [String: Any]? {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsdName),
+              let desc = DADiskCopyDescription(disk) as? [String: Any] else {
+            return nil
+        }
+        return desc
+    }
+
+    private static func nativeMediaDescriptions() -> [String: [String: Any]]? {
+        guard let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOMediaClass), &iter) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iter) }
+
+        var map: [String: [String: Any]] = [:]
+        var service = IOIteratorNext(iter)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+            guard let cfName = IORegistryEntryCreateCFProperty(
+                service,
+                kIOBSDNameKey as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String else {
+                continue
+            }
+            if let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, cfName),
+               let desc = DADiskCopyDescription(disk) as? [String: Any] {
+                map[cfName] = desc
+            }
+        }
+        return map
+    }
+
+    private static func buildDiskInfoFromDA(
+        bsdName: String,
+        desc: [String: Any],
+        includeVolumes: Bool,
+        childPartitionIDs: [String],
+        mediaMap: [String: [String: Any]]?,
+        activeRecords: [MountRecord]?,
+        activeSysMounts: Set<String>?
+    ) -> DiskInfo? {
+        let isWholeDisk = (desc[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? true
+        let wholeDiskBsd = nativeParentWholeBSDName(bsdName: bsdName, desc: desc)
+        let rawMediaName = (desc[kDADiskDescriptionMediaNameKey as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceModel = (desc[kDADiskDescriptionDeviceModelKey as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mediaName = (rawMediaName?.isEmpty == false ? rawMediaName! : (!deviceModel.isEmpty ? deviceModel : bsdName))
+        let size = (desc[kDADiskDescriptionMediaSizeKey as String] as? NSNumber)?.uint64Value ?? 0
+        let isInternal = (desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool) ?? false
+        let isRemovable = (desc[kDADiskDescriptionMediaRemovableKey as String] as? Bool) ?? false
+        let isEjectable = (desc[kDADiskDescriptionMediaEjectableKey as String] as? Bool) ?? false
+        let rawProto = desc[kDADiskDescriptionDeviceProtocolKey as String] as? String
+        let devicePath = (desc[kDADiskDescriptionDevicePathKey as String] as? String) ?? ""
+        let isDiskImage = !isInternal && (
+            deviceModel == "Disk Image" ||
+            rawProto == "Disk Image" ||
+            devicePath.contains("IODiskImageBlockStorageDevice") ||
+            devicePath.contains("IOHDIX")
+        )
+        let bus = isDiskImage ? "Disk Image" : rawProto
+        let content = (desc[kDADiskDescriptionMediaContentKey as String] as? String) ?? ""
+        let lowerContent = content.lowercased()
+        let upperContent = content.uppercased()
+        let isApfsContainer = lowerContent.contains("apple_apfs")
+            || upperContent == "EF57347C-0000-11AA-AA11-00306543ECAC"
+            || upperContent == "7C3457EF-0000-11AA-AA11-00306543ECAC"
+            || upperContent == "41504653-0000-11AA-AA11-00306543ECAC"
+            || mediaName == "AppleAPFSMedia"
+        let isProtected = isInternal || isApfsContainer
+
+        var volumes: [VolumeInfo] = []
+        if includeVolumes {
+            let recordsSnapshot = activeRecords ?? MountManager.shared.allRecordedMounts()
+            let sysMountsSnapshot = activeSysMounts ?? Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+
+            if isWholeDisk {
+                if !childPartitionIDs.isEmpty {
+                    for pBsd in childPartitionIDs {
+                        let pDesc = mediaMap?[pBsd] ?? nativeDescription(for: pBsd)
+                        if let pDesc,
+                           let vol = buildVolumeInfoFromDA(
+                            bsdName: pBsd,
+                            desc: pDesc,
+                            parentDisk: wholeDiskBsd,
+                            activeRecords: recordsSnapshot,
+                            activeSysMounts: sysMountsSnapshot
+                           ) {
+                            volumes.append(vol)
+                        }
+                    }
+                } else {
+                    let isPartitionScheme = lowerContent.contains("partition_scheme")
+                    if !isPartitionScheme {
+                        if let vol = buildVolumeInfoFromDA(
+                            bsdName: bsdName,
+                            desc: desc,
+                            parentDisk: wholeDiskBsd,
+                            activeRecords: recordsSnapshot,
+                            activeSysMounts: sysMountsSnapshot
+                        ) {
+                            volumes.append(vol)
+                        }
+                    }
+                }
+            } else {
+                if let vol = buildVolumeInfoFromDA(
+                    bsdName: bsdName,
+                    desc: desc,
+                    parentDisk: wholeDiskBsd,
+                    activeRecords: recordsSnapshot,
+                    activeSysMounts: sysMountsSnapshot
+                ) {
+                    volumes.append(vol)
+                }
+            }
+        }
+
+        return DiskInfo(
+            bsdName: bsdName,
+            size: size,
+            name: mediaName,
+            connection: bus,
+            isInternal: isInternal,
+            isRemovable: isRemovable,
+            isEjectable: isEjectable,
+            isDiskImage: isDiskImage,
+            isProtected: isProtected,
+            volumes: volumes
+        )
+    }
+
+    private static func buildVolumeInfoFromDA(
+        bsdName: String,
+        desc: [String: Any],
+        parentDisk: String?,
+        activeRecords: [MountRecord]?,
+        activeSysMounts: Set<String>?
+    ) -> VolumeInfo? {
+        let wholeDiskBsd = parentDisk ?? nativeParentWholeBSDName(bsdName: bsdName, desc: desc)
+        let size = (desc[kDADiskDescriptionMediaSizeKey as String] as? NSNumber)?.uint64Value ?? 0
+        let rawContent = (desc[kDADiskDescriptionMediaContentKey as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let partType = (rawContent?.isEmpty == false) ? rawContent : nil
+        let partUUID = extractCFUUIDString(desc[kDADiskDescriptionMediaUUIDKey as String])
+        let rawMountPath = (desc[kDADiskDescriptionVolumePathKey as String] as? URL)?.path
+        let sysMount: String?
+        if let rawMountPath, !rawMountPath.isEmpty {
+            sysMount = (rawMountPath.count > 1 && rawMountPath.hasSuffix("/"))
+                ? String(rawMountPath.dropLast())
+                : rawMountPath
+        } else {
+            sysMount = nil
+        }
+
+        let daVolName = desc[kDADiskDescriptionVolumeNameKey as String] as? String
+        let daVolUUID = extractCFUUIDString(desc[kDADiskDescriptionVolumeUUIDKey as String])
+        let rawFs = ((desc[kDADiskDescriptionVolumeKindKey as String] as? String)
+            ?? (desc[kDADiskDescriptionVolumeTypeKey as String] as? String)
+            ?? "").lowercased()
+
+        let devPath = "/dev/\(bsdName)"
+        let probeResult = SuperblockProbe.probe(path: devPath)
+
+        let fsKind: FileSystemKind
+        let fsState: FileSystemState
+        let label: String?
+        let uuid: String?
+        let isVerified: Bool
+
+        if let probe = probeResult {
+            fsKind = probe.fileSystem
+            fsState = probe.state
+            label = probe.label ?? daVolName
+            uuid = probe.uuid ?? daVolUUID
+            isVerified = true
+        } else {
+            fsKind = classifyFallbackFileSystem(rawFs: rawFs, content: partType ?? "")
+            fsState = .unknown
+            label = daVolName
+            uuid = daVolUUID
+            isVerified = false
+        }
+
+        let fsInfo = FileSystemInfo(
+            kind: fsKind,
+            label: label,
+            uuid: uuid,
+            state: fsState,
+            isVerified: isVerified
+        )
+
+        let recordsSnapshot = activeRecords ?? MountManager.shared.allRecordedMounts()
+        let sysMountsSnapshot = activeSysMounts ?? Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+        let montMount = recordsSnapshot.first(where: { rec in
+            let matchesBsd = rec.matchesDevice(bsdName)
+            let stdMount = MountTable.canonicalPath(rec.mountPoint)
+            return matchesBsd && sysMountsSnapshot.contains(stdMount)
+        })?.mountPoint
+
+        return VolumeInfo(
+            bsdName: bsdName,
+            wholeDiskBSDName: wholeDiskBsd,
+            size: size,
+            partitionType: partType,
+            partitionUUID: partUUID,
+            fileSystem: fsInfo,
+            systemMountPoint: sysMount,
+            montserratMountPoint: montMount
+        )
+    }
+    #endif
+
+    private static func classifyFallbackFileSystem(rawFs: String, content: String) -> FileSystemKind {
+        let lowerFs = rawFs.lowercased()
+        let lowerContent = content.lowercased()
+        let upperContent = content.uppercased()
+        if lowerFs.contains("ext4") || lowerContent.contains("ext4") { return .ext4 }
+        if lowerFs.contains("ext3") || lowerContent.contains("ext3") { return .ext3 }
+        if lowerFs.contains("ext2") || lowerContent.contains("ext2") { return .ext2 }
+        if lowerFs.contains("btrfs") || lowerContent.contains("btrfs") { return .btrfs }
+        if lowerFs.contains("xfs") || lowerContent.contains("xfs") { return .xfs }
+        if lowerFs.contains("f2fs") || lowerContent.contains("f2fs") { return .f2fs }
+        if lowerFs.contains("reiser") || lowerContent.contains("reiser") { return .reiserfs }
+        if lowerFs.contains("squash") || lowerContent.contains("squash") { return .squashfs }
+        if lowerFs.contains("cd9660") || lowerFs.contains("iso9660") || lowerContent.contains("cd_rom") { return .iso9660 }
+        if lowerFs.contains("ufs") || lowerContent.contains("freebsd-ufs") || lowerContent.contains("openbsd") { return .ufs }
+        if lowerFs.contains("jfs") { return .jfs }
+        if lowerFs.contains("zfs") || lowerContent.contains("zfs") { return .zfs }
+        if lowerContent.contains("linux_lvm") || upperContent == "E6D6D379-F507-44C2-A23C-238F2A3DF928" { return .lvm2 }
+        if lowerContent.contains("linux_raid") || upperContent == "A19D880F-05FC-4D3B-A006-743F0F84911E" { return .linuxRaid }
+        if lowerContent.contains("linux_swap") || upperContent == "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" { return .linuxSwap }
+        if lowerFs.contains("linux") || lowerContent.contains("linux") || upperContent == "0FC63DAF-8483-4772-8E79-3D69D8477DE4" { return .ext4 }
+        if lowerFs.contains("ntfs") || lowerContent.contains("ntfs") || lowerContent.contains("windows_ntfs") { return .ntfs }
+        if lowerFs.contains("exfat") || lowerContent.contains("exfat") { return .exfat }
+        if lowerFs.contains("ms-dos") || lowerFs.contains("msdos") || lowerFs.contains("fat32") || lowerContent.contains("dos") { return .fat32 }
+        if lowerFs.contains("apfs") || lowerContent.contains("apfs")
+            || upperContent == "7C3457EF-0000-11AA-AA11-00306543ECAC"
+            || upperContent == "EF57347C-0000-11AA-AA11-00306543ECAC"
+            || upperContent == "41504653-0000-11AA-AA11-00306543ECAC" { return .apfs }
+        if lowerFs.contains("hfs") || lowerContent.contains("hfs") || upperContent == "48465300-0000-11AA-AA11-00306543ECAC" { return .hfsplus }
+        return .unknown
+    }
+
+    private static func inspectDiskViaDiskutil(
         bsdName: String,
         includeVolumes: Bool,
         prefetchedPartitionIDs: [String]?,
@@ -211,7 +582,7 @@ public enum DiskProbe {
 
                 if !partitionIds.isEmpty {
                     for pBsd in partitionIds {
-                        if let vol = inspectVolume(
+                        if let vol = inspectVolumeViaDiskutil(
                             bsdName: pBsd,
                             parentDisk: wholeDiskBsd,
                             activeRecords: recordsSnapshot,
@@ -223,7 +594,7 @@ public enum DiskProbe {
                 } else {
                     let isPartitionScheme = content.lowercased().contains("partition_scheme")
                     if !isPartitionScheme {
-                        if let vol = inspectVolume(
+                        if let vol = inspectVolumeViaDiskutil(
                             bsdName: cleanBsd,
                             parentDisk: wholeDiskBsd,
                             activeRecords: recordsSnapshot,
@@ -234,7 +605,7 @@ public enum DiskProbe {
                     }
                 }
             } else {
-                if let vol = inspectVolume(
+                if let vol = inspectVolumeViaDiskutil(
                     bsdName: cleanBsd,
                     parentDisk: wholeDiskBsd,
                     activeRecords: recordsSnapshot,
@@ -261,15 +632,30 @@ public enum DiskProbe {
 
     /// Inspects a specific volume / partition
     public static func inspectVolume(bsdName: String, parentDisk: String? = nil) -> VolumeInfo? {
-        return inspectVolume(
-            bsdName: bsdName,
+        let cleanBsd = cleanBSDName(bsdName)
+        guard !cleanBsd.isEmpty else { return nil }
+
+        #if canImport(IOKit) && canImport(DiskArbitration)
+        if let desc = nativeDescription(for: cleanBsd) {
+            return buildVolumeInfoFromDA(
+                bsdName: cleanBsd,
+                desc: desc,
+                parentDisk: parentDisk,
+                activeRecords: nil,
+                activeSysMounts: nil
+            )
+        }
+        #endif
+
+        return inspectVolumeViaDiskutil(
+            bsdName: cleanBsd,
             parentDisk: parentDisk,
             activeRecords: nil,
             activeSysMounts: nil
         )
     }
 
-    private static func inspectVolume(
+    private static func inspectVolumeViaDiskutil(
         bsdName: String,
         parentDisk: String?,
         activeRecords: [MountRecord]?,
@@ -307,31 +693,9 @@ public enum DiskProbe {
             uuid = probe.uuid ?? (dict["VolumeUUID"] as? String)
             isVerified = true
         } else {
-            let rawFs = (dict["FilesystemType"] as? String ?? dict["FilesystemName"] as? String ?? "").lowercased()
-            let content = (dict["Content"] as? String ?? "").lowercased()
-            if rawFs.contains("ext4") || content.contains("ext4") { fsKind = .ext4 }
-            else if rawFs.contains("ext3") || content.contains("ext3") { fsKind = .ext3 }
-            else if rawFs.contains("ext2") || content.contains("ext2") { fsKind = .ext2 }
-            else if rawFs.contains("btrfs") || content.contains("btrfs") { fsKind = .btrfs }
-            else if rawFs.contains("xfs") || content.contains("xfs") { fsKind = .xfs }
-            else if rawFs.contains("f2fs") || content.contains("f2fs") { fsKind = .f2fs }
-            else if rawFs.contains("reiser") || content.contains("reiser") { fsKind = .reiserfs }
-            else if rawFs.contains("squash") || content.contains("squash") { fsKind = .squashfs }
-            else if rawFs.contains("cd9660") || rawFs.contains("iso9660") || content.contains("cd_rom") { fsKind = .iso9660 }
-            else if rawFs.contains("ufs") || content.contains("freebsd-ufs") || content.contains("openbsd") { fsKind = .ufs }
-            else if rawFs.contains("jfs") { fsKind = .jfs }
-            else if rawFs.contains("zfs") || content.contains("zfs") { fsKind = .zfs }
-            else if content.contains("linux_lvm") { fsKind = .lvm2 }
-            else if content.contains("linux_raid") { fsKind = .linuxRaid }
-            else if content.contains("linux_swap") { fsKind = .linuxSwap }
-            else if rawFs.contains("linux") || content.contains("linux") { fsKind = .ext4 }
-            else if rawFs.contains("ntfs") || content.contains("ntfs") || content.contains("windows_ntfs") { fsKind = .ntfs }
-            else if rawFs.contains("exfat") || content.contains("exfat") { fsKind = .exfat }
-            else if rawFs.contains("ms-dos") || rawFs.contains("fat32") || content.contains("dos") { fsKind = .fat32 }
-            else if rawFs.contains("apfs") || content.contains("apfs") { fsKind = .apfs }
-            else if rawFs.contains("hfs") || content.contains("hfs") { fsKind = .hfsplus }
-            else { fsKind = .unknown }
-
+            let rawFs = (dict["FilesystemType"] as? String ?? dict["FilesystemName"] as? String ?? "")
+            let content = (dict["Content"] as? String ?? "")
+            fsKind = classifyFallbackFileSystem(rawFs: rawFs, content: content)
             fsState = .unknown
             label = dict["VolumeName"] as? String
             uuid = dict["VolumeUUID"] as? String

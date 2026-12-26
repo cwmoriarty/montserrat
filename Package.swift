@@ -116,7 +116,8 @@ let package = Package(
             dependencies: ["CLegacyFS", "CAppleExplorer", "CCowFS"],
             path: "Sources/MontserratCore",
             linkerSettings: [
-                .linkedFramework("IOKit")
+                .linkedFramework("IOKit"),
+                .linkedFramework("DiskArbitration")
             ]
         ),
         .target(

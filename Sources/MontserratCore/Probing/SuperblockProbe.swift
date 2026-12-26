@@ -139,7 +139,41 @@ public enum SuperblockProbe {
             return nil
         }
         defer { reader.close() }
-        return probe(reader: reader)
+        return probe(reader: PageCachedReader(base: reader))
+    }
+
+    internal final class PageCachedReader: SuperblockReadable {
+        private let base: any SuperblockReadable
+        private let pageSize: UInt64 = 4096
+        private var pages: [UInt64: Data] = [:]
+
+        init(base: any SuperblockReadable) {
+            self.base = base
+        }
+
+        func readBytes(offset: UInt64, length: Int) -> Data? {
+            guard length > 0 else { return Data() }
+            let end = offset &+ UInt64(length - 1)
+            let pageIdx = offset / pageSize
+            if end / pageSize == pageIdx, pages.count < 32 {
+                if let cached = pages[pageIdx] {
+                    let localOff = Int(offset % pageSize)
+                    if localOff + length <= cached.count {
+                        return cached.subdata(in: localOff..<(localOff + length))
+                    }
+                    return nil
+                }
+                if let pageData = base.readBytes(offset: pageIdx * pageSize, length: Int(pageSize)) {
+                    pages[pageIdx] = pageData
+                    let localOff = Int(offset % pageSize)
+                    if localOff + length <= pageData.count {
+                        return pageData.subdata(in: localOff..<(localOff + length))
+                    }
+                    return nil
+                }
+            }
+            return base.readBytes(offset: offset, length: length)
+        }
     }
 
     /// Probes any byte-readable source (file descriptor, disk image, or FSKit block device resource).

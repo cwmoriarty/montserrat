@@ -1,6 +1,15 @@
 import SwiftUI
 import MontserratCore
 
+private extension Color {
+    static let montserratAccent = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0x74 / 255.0, green: 0xC6 / 255.0, blue: 0x9D / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0x2D / 255.0, green: 0x6A / 255.0, blue: 0x4F / 255.0, alpha: 1.0)
+    })
+}
+
 struct DiskMenuView: View {
     @ObservedObject var model: AppModel
     @State private var showingLogs = false
@@ -69,7 +78,7 @@ struct DiskMenuView: View {
                 } else {
                     Text("Daemon: Active")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.green)
+                        .foregroundColor(.montserratAccent)
                 }
 
                 Spacer()
@@ -140,22 +149,16 @@ struct DiskMenuView: View {
 
             // Disk, Volume, and Active Session Content
             if model.disks.isEmpty && model.containerSessions.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     Image(systemName: "externaldrive")
-                        .font(.system(size: 28, weight: .light))
+                        .font(.system(size: 24, weight: .light))
                         .foregroundColor(.secondary.opacity(0.7))
-                        .padding(.top, 16)
+                        .padding(.top, 18)
 
                     Text("No External Drives")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.secondary)
-
-                    Text("Connected Linux, BSD, NTFS, and archival block devices appear here automatically.")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, 18)
                 }
                 .frame(maxWidth: .infinity)
             } else {
@@ -202,7 +205,7 @@ struct DiskMenuView: View {
             // Status and Footer Bar
             HStack(spacing: 8) {
                 Circle()
-                    .fill(model.activeMounts.isEmpty && model.containerSessions.isEmpty ? Color.secondary.opacity(0.4) : Color.green)
+                    .fill(model.activeMounts.isEmpty && model.containerSessions.isEmpty ? Color.secondary.opacity(0.4) : Color.montserratAccent)
                     .frame(width: 6, height: 6)
                     .accessibilityLabel(
                         model.activeMounts.isEmpty && model.containerSessions.isEmpty
@@ -337,7 +340,7 @@ struct ActiveSessionsSection: View {
             ForEach(sessions) { session in
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(Color.green)
+                        .fill(Color.montserratAccent)
                         .frame(width: 6, height: 6)
                         .accessibilityLabel("Active session")
 
@@ -462,7 +465,7 @@ struct VolumeRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(vol.isMounted ? Color.green : Color.secondary.opacity(0.35))
+                .fill(vol.isMounted ? Color.montserratAccent : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
                 .accessibilityLabel(vol.isMounted ? "Mounted" : "Not mounted")
 

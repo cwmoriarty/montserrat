@@ -30,7 +30,7 @@ public final class AppModel: ObservableObject {
     private var pendingAppearedBSDNames: [String] = []
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.2"
     }
 
     public init() {

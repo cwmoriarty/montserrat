@@ -763,4 +763,41 @@ struct BugReviewRegressionTests {
             }
         }
     }
+
+    @Test("v1.7.2: Native IOKit/DiskArbitration DiskProbe protects disk0 and PageCachedReader coalesces page reads")
+    func testNativeDiskProbeAndPageCachedReader() throws {
+        // 1. Native DiskProbe.inspectDisk on disk0 must report internal + protected in-process
+        let disk0 = DiskProbe.inspectDisk(bsdName: "disk0", includeVolumes: false)
+        #expect(disk0 != nil)
+        #expect(disk0?.isInternal == true)
+        #expect(disk0?.isProtected == true)
+
+        // 2. PageCachedReader must coalesce repeated reads inside the same 4 KiB page into 1 base read
+        final class CountingReader: SuperblockReadable {
+            let payload: Data
+            var readCount = 0
+            init(payload: Data) { self.payload = payload }
+            func readBytes(offset: UInt64, length: Int) -> Data? {
+                readCount += 1
+                let start = Int(offset)
+                guard start >= 0, start < payload.count else { return nil }
+                let end = min(start + length, payload.count)
+                return payload.subdata(in: start..<end)
+            }
+        }
+
+        var img = Data(repeating: 0, count: 8192)
+        // Put XFS magic "XFSB" at offset 0 and ext4 magic at offset 1024+56 (verify repeated reads hit cache)
+        img.replaceSubrange(0..<4, with: Data("XFSB".utf8))
+        let base = CountingReader(payload: img)
+        let cached = SuperblockProbe.PageCachedReader(base: base)
+
+        let a = cached.readBytes(offset: 1024, length: 1024)
+        let b = cached.readBytes(offset: 0, length: 512)
+        let c = cached.readBytes(offset: 1024, length: 640)
+        #expect(a?.count == 1024)
+        #expect(b?.prefix(4) == Data("XFSB".utf8))
+        #expect(c?.count == 640)
+        #expect(base.readCount == 1)
+    }
 }
