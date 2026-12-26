@@ -8,11 +8,19 @@ final class MontserratDaemon: @unchecked Sendable {
     private let watcher = DiskWatcher()
     private let mountManager = MountManager.shared
     private let workerQueue = DispatchQueue(label: "com.cwmoriarty.montserratd.worker", qos: .utility)
+    private var pendingAppeared: Set<String> = []
+    private var debounceWorkItem: DispatchWorkItem?
     private var isRunning = false
     private var signalSources: [DispatchSourceSignal] = []
 
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+
+        if args.contains("--version") || args.contains("-V") {
+            let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.2"
+            print("montserratd version \(version)")
+            exit(0)
+        }
 
         if args.contains("--install") {
             do {
@@ -50,6 +58,7 @@ final class MontserratDaemon: @unchecked Sendable {
 
     func start() {
         isRunning = true
+        SyncManager.shared.start()
 
         // Reconcile any stale mount entries from previous runs and scan connected disks asynchronously
         workerQueue.async {
@@ -138,21 +147,32 @@ final class MontserratDaemon: @unchecked Sendable {
 
     private func handleDiskAppeared(bsdName: String) {
         print("[montserratd] Device appearance notification: \(bsdName)")
-        Thread.sleep(forTimeInterval: 0.5)
-
-        if let disk = DiskProbe.inspectDisk(bsdName: bsdName) {
-            print("[montserratd] Inspected disk \(bsdName) with \(disk.volumes.count) volume(s)")
-            for vol in disk.volumes {
-                tryMountVolume(vol)
+        pendingAppeared.insert(DiskProbe.cleanBSDName(bsdName))
+        debounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let batch = self.pendingAppeared
+            self.pendingAppeared.removeAll()
+            var mountedBSDs = Set<String>()
+            for name in batch.sorted() {
+                if let disk = DiskProbe.inspectDisk(bsdName: name) {
+                    print("[montserratd] Inspected disk \(name) with \(disk.volumes.count) volume(s)")
+                    for vol in disk.volumes where mountedBSDs.insert(vol.bsdName).inserted {
+                        self.tryMountVolume(vol)
+                    }
+                } else if let vol = DiskProbe.inspectVolume(bsdName: name),
+                          mountedBSDs.insert(vol.bsdName).inserted {
+                    self.tryMountVolume(vol)
+                }
             }
-        } else if let vol = DiskProbe.inspectVolume(bsdName: bsdName) {
-            tryMountVolume(vol)
         }
+        debounceWorkItem = item
+        workerQueue.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 
     private func tryMountVolume(_ vol: VolumeInfo) {
         print("[montserratd] Checking volume: \(vol.bsdName), filesystem: \(vol.fileSystem.kind.displayName), isMounted: \(vol.isMounted)")
-        guard vol.fileSystem.kind.isSupportedByMontserrat else {
+        guard vol.fileSystem.kind.isMountableByMontserrat else {
             return
         }
 
@@ -169,9 +189,11 @@ final class MontserratDaemon: @unchecked Sendable {
             return
         }
 
-        let readOnly = (vol.fileSystem.state == .needsRecovery ||
-                        vol.fileSystem.state == .needsCheck ||
-                        vol.fileSystem.state == .backupSuperblockRecoverable)
+        let readOnly = vol.fileSystem.kind.isReadOnlySupported ||
+                       vol.fileSystem.kind.supportsOptInReadWrite ||
+                       vol.fileSystem.state == .needsRecovery ||
+                       vol.fileSystem.state == .needsCheck ||
+                       vol.fileSystem.state == .backupSuperblockRecoverable
 
         let req = MountRequest(
             target: devPath,
@@ -218,8 +240,13 @@ final class MontserratDaemon: @unchecked Sendable {
             }
             let backupPath = "\(path).1"
             _ = try? fm.removeItem(atPath: backupPath)
-            _ = try? fm.moveItem(atPath: path, toPath: backupPath)
-            fm.createFile(atPath: path, contents: Data(), attributes: nil)
+            _ = try? fm.copyItem(atPath: path, toPath: backupPath)
+            #if canImport(Darwin)
+            let fd = Darwin.open(path, O_WRONLY | O_TRUNC)
+            if fd >= 0 { Darwin.close(fd) }
+            #else
+            try? Data().write(to: URL(fileURLWithPath: path))
+            #endif
         }
     }
 }

@@ -92,15 +92,18 @@ public enum PrivilegeManager {
         let paths = EngineRegistry.discover()
         let fm = FileManager.default
 
+        let resolvedDaemon = URL(fileURLWithPath: daemonExecutablePath).resolvingSymlinksInPath().path
         var copyCommands: [String] = [
             "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/bin"))",
             "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/run"))",
             "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/conf"))",
             "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/FSKit"))",
             "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/engines/bin"))",
-            "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/engines/sbin"))",
-            "/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(daemonExecutablePath)) \(escapeShellArgument(installedDaemonPath))"
+            "/usr/bin/install -d -m 755 -o root -g wheel \(escapeShellArgument("\(supportDir)/engines/sbin"))"
         ]
+        if resolvedDaemon != installedDaemonPath {
+            copyCommands.append("/usr/bin/install -m 755 -o root -g wheel \(escapeShellArgument(resolvedDaemon)) \(escapeShellArgument(installedDaemonPath))")
+        }
 
         // Stage the `montserrat` CLI binary (root-owned 0755) alongside the daemon.
         let siblingCLI = URL(fileURLWithPath: daemonExecutablePath)
@@ -245,11 +248,39 @@ public enum PrivilegeManager {
         }
     }
 
-    /// Checks if the daemon is currently running via launchctl
+    /// Checks if the LaunchDaemon is currently loaded in the system domain (works for both root and non-root callers)
     public static func isDaemonLoaded() -> Bool {
+        if let printResult = try? CommandRunner.run("/bin/launchctl", arguments: ["print", "system/\(daemonPlistLabel)"]),
+           printResult.isSuccess {
+            return true
+        }
         guard let result = try? CommandRunner.run("/bin/launchctl", arguments: ["list", daemonPlistLabel]) else {
             return false
         }
         return result.isSuccess
+    }
+
+    /// Returns true when the staged root-owned daemon binary differs from the current app/Homebrew daemon binary.
+    public static func isDaemonOutdated() -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: installedDaemonPath),
+              let activeDaemon = EngineRegistry.findBinary("montserratd", requireRootOwned: false) else {
+            return false
+        }
+        let resolvedActive = URL(fileURLWithPath: activeDaemon).resolvingSymlinksInPath().path
+        let resolvedInstalled = URL(fileURLWithPath: installedDaemonPath).resolvingSymlinksInPath().path
+        if resolvedActive == resolvedInstalled {
+            return false
+        }
+        guard let activeAttrs = try? fm.attributesOfItem(atPath: resolvedActive),
+              let installedAttrs = try? fm.attributesOfItem(atPath: resolvedInstalled),
+              let activeSize = activeAttrs[.size] as? UInt64,
+              let installedSize = installedAttrs[.size] as? UInt64 else {
+            return false
+        }
+        if activeSize != installedSize {
+            return true
+        }
+        return !fm.contentsEqual(atPath: resolvedActive, andPath: resolvedInstalled)
     }
 }

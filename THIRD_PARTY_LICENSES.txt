@@ -1,0 +1,40 @@
+Third-Party Licenses and Source Availability
+=============================================
+
+Montserrat (Swift application, CLI, daemon, CCowFS, and packaging scripts)
+is licensed under the MIT License (see LICENSE).
+
+Binary distributions of Montserrat (DMG, PKG, and universal tarballs) bundle
+the following open-source components. Complete corresponding source code for
+all GPL/LGPL components is publicly available at the pinned upstream archives
+below (also listed with SHA-256 checksums in engines/versions.env) and in the
+Montserrat source repository at https://github.com/cwmoriarty/montserrat.
+
+1. e2fsprogs 1.47.4 (fuse2fs, mke2fs, e2fsck, libext2fs, libcom_err, libe2p)
+   License: GNU General Public License v2.0 (see LICENSES/GPL-2.0.txt) and
+            GNU Lesser General Public License v2.1 (for libext2fs/libe2p)
+   Source:  https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz
+   Mirror:  https://github.com/cwmoriarty/montserrat/releases/download/v1.0.0/e2fsprogs-1.47.4.tar.xz
+   SHA-256: fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b
+
+2. ntfs-3g_ntfsprogs 2026.9.28 (ntfs-3g, ntfsfix, mkntfs)
+   License: GNU General Public License v2.0 or later (see LICENSES/GPL-2.0.txt)
+   Source:  https://www.tuxera.com/opensource/ntfs-3g_ntfsprogs-2026.9.28.tgz
+   Mirror:  https://github.com/cwmoriarty/montserrat/releases/download/v1.0.0/ntfs-3g_ntfsprogs-2026.9.28.tgz
+   SHA-256: 350d9415c59f7c3fa74e23985ad2d56423c6a168337368f672e2e362d8f295c8
+
+3. legacyfs 0.7.1 (liblegacyfs, legacyfs, legacyfs-mount)
+   License: MIT License
+   Source:  https://github.com/cwmoriarty/legacyfs/archive/refs/tags/v0.7.1.tar.gz
+   SHA-256: b9d4a242c113d1e16c1c15bc10ea6f40d6971f1788a0dceb277c9eb27bc2519d
+
+4. apple-explorer 0.4.3 (libappleexplorer, apple-explorer, apple-explorer-mount)
+   License: MIT License
+   Source:  https://github.com/cwmoriarty/apple-explorer/archive/refs/tags/v0.4.3.tar.gz
+   SHA-256: 89e595fac439204e485c592efb914607a40bb06330953e6f84dfd6c6dc1476b0
+
+Optional External Dependencies (Not Bundled):
+- FUSE-T (https://www.fuse-t.org/): Installed separately by the user when needed
+  on macOS 13-15.3 or for FUSE-backed mounts. Free for non-commercial use.
+- TestDisk-NG / PhotoRec-NG (https://github.com/cwmoriarty/TestDisk-NG):
+  Optional partition and file recovery companion licensed under GPL-2.0-or-later.

@@ -169,7 +169,7 @@ $ICON_PLIST_ENTRY
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2025 Chris Moriarty. MIT License.</string>
+    <string>Copyright © 2026 Chris Moriarty. MIT License (bundled engines GPL-2.0 / MIT).</string>
 </dict>
 </plist>
 EOF
@@ -196,6 +196,12 @@ sign_host_app() {
         codesign --force -s - "$target"
     fi
 }
+
+echo "==> Staging license and third-party notices..."
+mkdir -p "$APP_RESOURCES/LICENSES"
+cp "$HERE/LICENSE" "$APP_RESOURCES/LICENSES/LICENSE.txt"
+[ -f "$HERE/THIRD_PARTY_LICENSES.txt" ] && cp "$HERE/THIRD_PARTY_LICENSES.txt" "$APP_RESOURCES/LICENSES/THIRD_PARTY_LICENSES.txt"
+[ -f "$HERE/LICENSES/GPL-2.0.txt" ] && cp "$HERE/LICENSES/GPL-2.0.txt" "$APP_RESOURCES/LICENSES/GPL-2.0.txt"
 
 echo "==> Signing embedded binaries and helper engines..."
 find "$APP_RESOURCES/bin" "$APP_RESOURCES/engines" -type f -perm +111 2>/dev/null | while read -r bin; do
@@ -236,6 +242,11 @@ echo "==> Assembling DMG staging directory..."
 cp -R "$APP_BUNDLE" "$DMG_STAGING/"
 ln -s /Applications "$DMG_STAGING/Applications"
 cp "$HERE/LICENSE" "$DMG_STAGING/LICENSE.txt"
+[ -f "$HERE/THIRD_PARTY_LICENSES.txt" ] && cp "$HERE/THIRD_PARTY_LICENSES.txt" "$DMG_STAGING/THIRD_PARTY_LICENSES.txt"
+if [ -f "$HERE/LICENSES/GPL-2.0.txt" ]; then
+    mkdir -p "$DMG_STAGING/LICENSES"
+    cp "$HERE/LICENSES/GPL-2.0.txt" "$DMG_STAGING/LICENSES/GPL-2.0.txt"
+fi
 
 echo "==> Generating compressed DMG: $DMG_OUTPUT..."
 hdiutil create \

@@ -359,13 +359,15 @@ public final class BackupBundleManager: @unchecked Sendable {
 
             let deadline = Date().addingTimeInterval(20.0)
             var mounted = false
+            var pollDelay: TimeInterval = 0.01
             while Date() < deadline {
                 if MountTable.isMountPoint(destURL.path) {
                     mounted = true
                     break
                 }
                 if !proc.isRunning { break }
-                Thread.sleep(forTimeInterval: 0.15)
+                Thread.sleep(forTimeInterval: pollDelay)
+                pollDelay = min(pollDelay * 2.0, 0.15)
             }
             guard mounted else {
                 if proc.isRunning { proc.terminate() }
@@ -419,13 +421,15 @@ public final class BackupBundleManager: @unchecked Sendable {
         let virtualPath = mapperBase.appendingPathComponent("bundle.raw").path
         let deadline = Date().addingTimeInterval(15.0)
         var ready = false
+        var pollDelay: TimeInterval = 0.01
         while Date() < deadline {
             if MountTable.isMountPoint(mapperBase.path) && FileManager.default.fileExists(atPath: virtualPath) {
                 ready = true
                 break
             }
             if !proc.isRunning { break }
-            Thread.sleep(forTimeInterval: 0.15)
+            Thread.sleep(forTimeInterval: pollDelay)
+            pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
             if proc.isRunning { proc.terminate() }

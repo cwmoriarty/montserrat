@@ -12,6 +12,7 @@ public final class AppModel: ObservableObject {
     @Published public var autoMountEnabled: Bool = false
     @Published public var useFakeroot: Bool = false
     @Published public var daemonLoaded: Bool = false
+    @Published public var daemonOutdated: Bool = false
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
@@ -62,6 +63,7 @@ public final class AppModel: ObservableObject {
             let activeMounts = mountManager.activeMounts()
             let containerSessions = ContainerManager.shared.activeSessions()
             let daemonLoaded = PrivilegeManager.isDaemonLoaded()
+            let daemonOutdated = daemonLoaded ? PrivilegeManager.isDaemonOutdated() : false
             let testDiskNGPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
             let photoRecNGPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
 
@@ -83,6 +85,7 @@ public final class AppModel: ObservableObject {
                 self.activeMounts = activeMounts
                 self.containerSessions = containerSessions
                 self.daemonLoaded = daemonLoaded
+                self.daemonOutdated = daemonOutdated
                 self.testDiskNGPath = testDiskNGPath
                 self.photoRecNGPath = photoRecNGPath
                 self.writableHFSPlusTargets = writableHFSPlusSnapshot
@@ -788,6 +791,30 @@ public final class AppModel: ObservableObject {
                     self.log("Recovery handoff failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Recovery handoff failed"
+                }
+            }
+        }
+    }
+
+    public func updateDaemon() {
+        lastError = nil
+        statusMessage = "Updating daemon..."
+        Task.detached {
+            do {
+                guard let daemonPath = EngineRegistry.findBinary("montserratd", requireRootOwned: false) else {
+                    throw MontserratError.engineNotFound("montserratd")
+                }
+                try PrivilegeManager.installDaemon(daemonExecutablePath: daemonPath)
+                await MainActor.run {
+                    self.log("Updated background daemon to v\(self.appVersion)")
+                    self.statusMessage = "Daemon updated"
+                    self.refresh()
+                }
+            } catch {
+                await MainActor.run {
+                    self.log("Daemon update error: \(error.localizedDescription)")
+                    self.lastError = error.localizedDescription
+                    self.statusMessage = "Daemon update failed"
                 }
             }
         }

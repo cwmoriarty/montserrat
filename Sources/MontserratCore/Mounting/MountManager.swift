@@ -16,6 +16,8 @@ public final class MountManager: @unchecked Sendable {
     private let stateDir: URL
     private let additionalReadOnlyStateDirs: [URL]
     private let registryLock = NSLock()
+    private let fskitRegistrationLock = NSLock()
+    private var registeredFSKitAppexPath: String?
 
     public init(stateDir: URL? = nil, additionalReadOnlyStateDirs: [URL]? = nil) {
         if let dir = stateDir {
@@ -486,10 +488,11 @@ public final class MountManager: @unchecked Sendable {
 
         let pid = process.processIdentifier
 
-        // 7. Wait for mount to become active in system mount table
+        // 7. Wait for mount to become active in system mount table (fast backoff: 10ms -> 20ms -> 40ms -> 80ms -> 150ms)
         var mounted = false
         var processExitedEarly = false
         let deadline = Date().addingTimeInterval(request.timeout)
+        var pollDelay: TimeInterval = 0.01
         while Date() < deadline {
             if MountTable.isMountPoint(resolvedMountPath) {
                 mounted = true
@@ -499,7 +502,8 @@ public final class MountManager: @unchecked Sendable {
                 processExitedEarly = true
                 break
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: pollDelay)
+            pollDelay = min(pollDelay * 2.0, 0.15)
         }
 
         guard mounted else {
@@ -597,8 +601,16 @@ public final class MountManager: @unchecked Sendable {
     ) throws -> MountRecord? {
         let appexPath = EngineRegistry.findFSKitExtensionBundle()
         if let appexPath {
-            _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-a", appexPath])
-            _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", "com.cwmoriarty.montserrat.fskit"])
+            fskitRegistrationLock.lock()
+            let needsRegistration = (registeredFSKitAppexPath != appexPath)
+            if needsRegistration {
+                registeredFSKitAppexPath = appexPath
+            }
+            fskitRegistrationLock.unlock()
+            if needsRegistration {
+                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-a", appexPath])
+                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", "com.cwmoriarty.montserrat.fskit"])
+            }
         } else if !requireSuccess {
             return nil
         }

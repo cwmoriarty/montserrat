@@ -75,6 +75,10 @@ struct DiskMenuView: View {
                         .toggleStyle(.checkbox)
                         .font(.system(size: 10))
                         .help("Automatically mount supported drives while menu bar app is running")
+                } else if model.daemonOutdated {
+                    Text("Daemon: Outdated")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.orange)
                 } else {
                     Text("Daemon: Active")
                         .font(.system(size: 10, weight: .medium))
@@ -99,12 +103,21 @@ struct DiskMenuView: View {
                 .fixedSize()
                 .help("Mount a backup bundle, disk image, or multi-disk OpenZFS/Btrfs pool")
 
-                Button(model.daemonLoaded ? "Uninstall Daemon" : "Install Daemon") {
-                    model.toggleDaemonInstall()
+                if model.daemonLoaded && model.daemonOutdated {
+                    Button("Update Daemon") {
+                        model.updateDaemon()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10))
+                } else {
+                    Button(model.daemonLoaded ? "Uninstall Daemon" : "Install Daemon") {
+                        model.toggleDaemonInstall()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 10))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .font(.system(size: 10))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)

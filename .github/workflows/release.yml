@@ -81,7 +81,9 @@ jobs:
           ARCHS="arm64 x86_64" ./scripts/build.sh
           VERSION="${{ github.ref_name }}" ./scripts/package-release.sh
           codesign --verify --deep --strict dist/release/Montserrat.app
-          tar -czvf "montserrat-universal-${{ github.ref_name }}.tar.gz" -C dist bin engines conf FSKit
+          cp LICENSE THIRD_PARTY_LICENSES.txt dist/
+          cp -R LICENSES dist/
+          tar -czvf "montserrat-universal-${{ github.ref_name }}.tar.gz" -C dist bin engines conf FSKit LICENSE THIRD_PARTY_LICENSES.txt LICENSES
 
       - name: Clean Up Ephemeral Signing Artifacts
         if: always()

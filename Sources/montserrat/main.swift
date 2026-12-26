@@ -596,6 +596,9 @@ struct MontserratCLI {
         case "status":
             let loaded = PrivilegeManager.isDaemonLoaded()
             print("montserratd daemon status: \(loaded ? "RUNNING (Loaded via launchd)" : "STOPPED")")
+            if loaded && PrivilegeManager.isDaemonOutdated() {
+                print("Warning: staged daemon binary in \(EngineRegistry.privilegedSupportDir) is outdated. Run 'sudo montserrat daemon install' to update.")
+            }
         default:
             print("Usage: montserrat daemon [start|install|uninstall|status]")
         }

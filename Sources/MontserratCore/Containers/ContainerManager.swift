@@ -301,6 +301,7 @@ public final class ContainerManager: @unchecked Sendable {
         let virtualPath = mapperBase.appendingPathComponent("volume.raw").path
         let deadline = Date().addingTimeInterval(15.0)
         var ready = false
+        var pollDelay: TimeInterval = 0.01
         while Date() < deadline {
             if MountTable.isMountPoint(mapperBase.path) && FileManager.default.fileExists(atPath: virtualPath) {
                 ready = true
@@ -309,7 +310,8 @@ public final class ContainerManager: @unchecked Sendable {
             if !proc.isRunning {
                 break
             }
-            Thread.sleep(forTimeInterval: 0.15)
+            Thread.sleep(forTimeInterval: pollDelay)
+            pollDelay = min(pollDelay * 2.0, 0.15)
         }
 
         guard ready else {
@@ -451,13 +453,15 @@ public final class ContainerManager: @unchecked Sendable {
             let virtualPath = mapperBase.appendingPathComponent(rawFileName).path
             let deadline = Date().addingTimeInterval(15.0)
             var ready = false
+            var pollDelay: TimeInterval = 0.01
             while Date() < deadline {
                 if MountTable.isMountPoint(mapperBase.path) && FileManager.default.fileExists(atPath: virtualPath) {
                     ready = true
                     break
                 }
                 if !proc.isRunning { break }
-                Thread.sleep(forTimeInterval: 0.15)
+                Thread.sleep(forTimeInterval: pollDelay)
+                pollDelay = min(pollDelay * 2.0, 0.15)
             }
             guard ready else {
                 if proc.isRunning { proc.terminate() }
@@ -565,13 +569,15 @@ public final class ContainerManager: @unchecked Sendable {
         let virtualPath = mapperBase.appendingPathComponent(rawFileName).path
         let deadline = Date().addingTimeInterval(15.0)
         var ready = false
+        var pollDelay: TimeInterval = 0.01
         while Date() < deadline {
             if MountTable.isMountPoint(mapperBase.path) && FileManager.default.fileExists(atPath: virtualPath) {
                 ready = true
                 break
             }
             if !proc.isRunning { break }
-            Thread.sleep(forTimeInterval: 0.15)
+            Thread.sleep(forTimeInterval: pollDelay)
+            pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
             if proc.isRunning { proc.terminate() }
@@ -694,13 +700,15 @@ public final class ContainerManager: @unchecked Sendable {
         let virtualPath = mapperBase.appendingPathComponent(rawName).path
         let deadline = Date().addingTimeInterval(15.0)
         var ready = false
+        var pollDelay: TimeInterval = 0.01
         while Date() < deadline {
             if MountTable.isMountPoint(mapperBase.path) && FileManager.default.fileExists(atPath: virtualPath) {
                 ready = true
                 break
             }
             if !proc.isRunning { break }
-            Thread.sleep(forTimeInterval: 0.15)
+            Thread.sleep(forTimeInterval: pollDelay)
+            pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
             if proc.isRunning { proc.terminate() }
