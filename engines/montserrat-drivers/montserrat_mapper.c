@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +110,7 @@ static int mp_read(const char *path, char *buf, size_t size, off_t offset, struc
     if (size > g_map.virtual_size - uoff) {
         size = (size_t)(g_map.virtual_size - uoff);
     }
+    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
     if (size == 0) return 0;
 
     pthread_rwlock_rdlock(&g_map.state_lock);
@@ -156,6 +158,7 @@ static int mp_write(const char *path, const char *buf, size_t size, off_t offset
     if (offset < 0) return -EINVAL;
     uint64_t uoff = (uint64_t)offset;
     if (uoff > g_map.virtual_size || size > g_map.virtual_size - uoff) return -ENOSPC;
+    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
     if (size == 0) return 0;
 
     pthread_rwlock_rdlock(&g_map.state_lock);
@@ -319,7 +322,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--gid") == 0 && i + 1 < argc) {
             g_map.gid = (gid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("montserrat-mapper 1.7.2\n");
+            printf("montserrat-mapper 1.7.3\n");
             return 0;
         } else if (a[0] != '-') {
             if (pos_count < 32U) pos_args[pos_count++] = a;

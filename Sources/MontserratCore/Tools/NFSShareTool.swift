@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public struct NFSExportEntry: Sendable {
     public let path: String
@@ -24,10 +27,14 @@ public enum NFSShareTool {
         let kept = lines.filter { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { return false }
-            if trimmed.hasPrefix(quotedTarget + " ") || trimmed == quotedTarget {
+            if trimmed == quotedTarget ||
+               trimmed.hasPrefix(quotedTarget + " ") ||
+               trimmed.hasPrefix(quotedTarget + "\t") {
                 return false
             }
-            if trimmed.hasPrefix(cleanPath + " ") || trimmed == cleanPath {
+            if trimmed == cleanPath ||
+               trimmed.hasPrefix(cleanPath + " ") ||
+               trimmed.hasPrefix(cleanPath + "\t") {
                 return false
             }
             return true
@@ -111,7 +118,33 @@ public enum NFSShareTool {
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("montserrat_exports_\(UUID().uuidString).tmp")
             defer { try? FileManager.default.removeItem(at: tempURL) }
+            #if canImport(Darwin)
+            let payload = Data(content.utf8)
+            let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            guard fd >= 0 else {
+                throw MontserratError.commandFailed("nfsd export update", exitCode: 1, output: "Unable to create temporary exports file.")
+            }
+            let wroteOK: Bool = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return payload.isEmpty }
+                var total = 0
+                while total < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: total), raw.count - total)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    total += n
+                }
+                return true
+            }
+            Darwin.close(fd)
+            guard wroteOK else {
+                throw MontserratError.commandFailed("nfsd export update", exitCode: 1, output: "Unable to write temporary exports file.")
+            }
+            #else
             try content.write(to: tempURL, atomically: true, encoding: .utf8)
+            #endif
 
             let nfsCmd = enableNfsd ? "/sbin/nfsd enable && /sbin/nfsd update" : "/sbin/nfsd update"
             let cmd = "/usr/bin/install -m 644 -o root -g wheel \(PrivilegeManager.escapeShellArgument(tempURL.path)) \(exportsFilePath) && \(nfsCmd)"

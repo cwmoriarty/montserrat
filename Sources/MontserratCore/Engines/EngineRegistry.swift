@@ -160,22 +160,26 @@ public enum EngineRegistry {
 
         // 3. Executable-relative paths (Homebrew formula prefix, app bundle, install.sh prefix)
         if let execURL = Bundle.main.executableURL {
-            let execDir = execURL.deletingLastPathComponent().path
-            searchDirs.append(execDir)
-            searchDirs.append("\(execDir)/engines/bin")
-            searchDirs.append("\(execDir)/engines/sbin")
-            searchDirs.append("\(execDir)/../engines/bin")
-            searchDirs.append("\(execDir)/../engines/sbin")
-            searchDirs.append("\(execDir)/../Resources/bin")
-            searchDirs.append("\(execDir)/../Resources/engines/bin")
-            searchDirs.append("\(execDir)/../Resources/engines/sbin")
-            searchDirs.append("\(execDir)/../Helpers/engines/bin")
-            searchDirs.append("\(execDir)/../Helpers/engines/sbin")
-            searchDirs.append("\(execDir)/../bin")
-            searchDirs.append("\(execDir)/../share/montserrat/engines/bin")
-            searchDirs.append("\(execDir)/../share/montserrat/engines/sbin")
-            searchDirs.append("\(execDir)/../engines/out/bin")
-            searchDirs.append("\(execDir)/../engines/out/sbin")
+            let rawExecDir = execURL.deletingLastPathComponent().path
+            let resolvedExecDir = execURL.resolvingSymlinksInPath().deletingLastPathComponent().path
+            let execDirs = (rawExecDir == resolvedExecDir) ? [rawExecDir] : [rawExecDir, resolvedExecDir]
+            for execDir in execDirs {
+                searchDirs.append(execDir)
+                searchDirs.append("\(execDir)/engines/bin")
+                searchDirs.append("\(execDir)/engines/sbin")
+                searchDirs.append("\(execDir)/../engines/bin")
+                searchDirs.append("\(execDir)/../engines/sbin")
+                searchDirs.append("\(execDir)/../Resources/bin")
+                searchDirs.append("\(execDir)/../Resources/engines/bin")
+                searchDirs.append("\(execDir)/../Resources/engines/sbin")
+                searchDirs.append("\(execDir)/../Helpers/engines/bin")
+                searchDirs.append("\(execDir)/../Helpers/engines/sbin")
+                searchDirs.append("\(execDir)/../bin")
+                searchDirs.append("\(execDir)/../share/montserrat/engines/bin")
+                searchDirs.append("\(execDir)/../share/montserrat/engines/sbin")
+                searchDirs.append("\(execDir)/../engines/out/bin")
+                searchDirs.append("\(execDir)/../engines/out/sbin")
+            }
         }
 
         // 4. Privileged root-owned fallback for non-daemon callers (avoid shadowing newer app/Homebrew installs)

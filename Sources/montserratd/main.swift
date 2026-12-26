@@ -17,8 +17,7 @@ final class MontserratDaemon: @unchecked Sendable {
         let args = Array(CommandLine.arguments.dropFirst())
 
         if args.contains("--version") || args.contains("-V") {
-            let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.2"
-            print("montserratd version \(version)")
+            print("montserratd version \(MontserratVersion.runtimeVersion)")
             exit(0)
         }
 

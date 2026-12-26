@@ -60,8 +60,7 @@ struct MontserratCLI {
             case "-h", "--help", "help":
                 printUsage()
             case "-v", "--version", "version":
-                let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.2"
-                print("montserrat version \(version) (macOS 13+)")
+                print("montserrat version \(MontserratVersion.runtimeVersion) (macOS 13+)")
             default:
                 print("Unknown command: \(command)\n")
                 printUsage()
@@ -895,15 +894,17 @@ struct MontserratCLI {
             }
         case "mount":
             guard let target = pos.first else {
-                print("Usage: montserrat sparsebundle mount <bundle|dmg|disk> [--snapshot <name>] [--volume <N>] [--at <path>]")
+                print("Usage: montserrat sparsebundle mount <bundle|dmg|disk> [--snapshot <name>] [--volume <N>] [--at <path>] [--rw]")
                 exit(1)
             }
+            let readWrite = rest.contains("--rw")
             let session = try BackupBundleManager.shared.mountBackup(
                 target: target,
                 mountPoint: atURL,
                 volumeIndex: volumeIdx,
                 snapshotName: snapshotName,
-                password: password
+                password: password,
+                readWrite: readWrite
             )
             print("Mounted \(session.volumeName) [\(session.containerKind)] -> \(session.mountedVolumePoint ?? session.mapperMountPoint)")
         case "extract":
@@ -997,12 +998,14 @@ struct MontserratCLI {
     }
 
     static func handleInstallFuseT() throws {
-        let currentDir = FileManager.default.currentDirectoryPath
-        let pkgCandidates = [
+        var pkgCandidates = [
             "/usr/local/share/montserrat/packages/fuse-t.pkg",
-            "/opt/homebrew/share/montserrat/packages/fuse-t.pkg",
-            "\(currentDir)/engines/packages/fuse-t.pkg"
+            "/opt/homebrew/share/montserrat/packages/fuse-t.pkg"
         ]
+        if !PrivilegeManager.isRoot {
+            let currentDir = FileManager.default.currentDirectoryPath
+            pkgCandidates.append("\(currentDir)/engines/packages/fuse-t.pkg")
+        }
         let bundledPkg = pkgCandidates.first(where: { FileManager.default.fileExists(atPath: $0) })
 
         if let pkg = bundledPkg {

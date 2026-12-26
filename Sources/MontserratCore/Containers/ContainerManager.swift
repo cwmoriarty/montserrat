@@ -788,31 +788,91 @@ public final class ContainerManager: @unchecked Sendable {
         }
 
         for session in matches {
+            let canonMapper = MountTable.canonicalPath(session.mapperMountPoint)
+            let canonInner = session.mountedVolumePoint.map { MountTable.canonicalPath($0) }
+
+            // 1. Flush and unmount inner filesystem mount cleanly before forced fallback
             if let innerMount = session.mountedVolumePoint {
-                try? MountManager.shared.unmount(target: innerMount, force: true)
-            } else {
-                try? MountManager.shared.unmount(target: session.virtualBlockPath, force: true)
+                SyncManager.shared.flushBarrier(mountPoint: innerMount)
+                if (try? MountManager.shared.unmount(target: innerMount, force: false)) == nil {
+                    try? MountManager.shared.unmount(target: innerMount, force: true)
+                }
+            } else if session.virtualBlockPath != session.source {
+                if (try? MountManager.shared.unmount(target: session.virtualBlockPath, force: false)) == nil {
+                    try? MountManager.shared.unmount(target: session.virtualBlockPath, force: true)
+                }
             }
 
-            let unmountRes = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", session.mapperMountPoint])
-            if unmountRes?.isSuccess != true {
-                _ = try? CommandRunner.run("/sbin/umount", arguments: ["-f", session.mapperMountPoint])
+            // 2. Unmount mapper mount point cleanly first (skip if already unmounted as innerMount)
+            if MountTable.isMountPoint(canonMapper) {
+                SyncManager.shared.flushBarrier(mountPoint: session.mapperMountPoint)
+                var unmountOK = false
+                if let graceful = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", session.mapperMountPoint]),
+                   graceful.isSuccess || !MountTable.isMountPoint(canonMapper) {
+                    unmountOK = true
+                }
+                if !unmountOK {
+                    let forced = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", session.mapperMountPoint])
+                    if forced?.isSuccess == true || !MountTable.isMountPoint(canonMapper) {
+                        unmountOK = true
+                    }
+                }
+                if !unmountOK {
+                    let umountRes = try? CommandRunner.run("/sbin/umount", arguments: ["-f", session.mapperMountPoint])
+                    if umountRes?.isSuccess == true || !MountTable.isMountPoint(canonMapper) {
+                        unmountOK = true
+                    }
+                }
+                if !unmountOK && MountTable.isMountPoint(canonMapper) {
+                    throw MontserratError.unmountFailed(
+                        session.mapperMountPoint,
+                        details: "Failed to unmount \(session.containerKind) container '\(session.volumeName)'."
+                    )
+                }
             }
-            if session.pid > 1 && (
-                MountManager.isVerifiedEngineProcess(
-                    pid: session.pid,
-                    expectedEnginePath: "montserrat-mapper",
-                    expectedEngineName: "montserrat-mapper"
-                ) ||
-                MountManager.isVerifiedEngineProcess(
-                    pid: session.pid,
-                    expectedEnginePath: "apple-explorer-mount",
-                    expectedEngineName: "apple-explorer-mount"
+
+            // 3. Also verify inner mount point is actually gone before terminating mapper
+            if let canonInner, canonInner != canonMapper, MountTable.isMountPoint(canonInner) {
+                throw MontserratError.unmountFailed(
+                    canonInner,
+                    details: "Inner volume '\(canonInner)' is still mounted; close open files or retry with administrator privileges."
                 )
-            ) {
-                kill(session.pid, SIGTERM)
             }
-            try? FileManager.default.removeItem(atPath: session.mapperMountPoint)
+
+            // 4. Terminate verified mapper/mount engine cleanly
+            if session.pid > 1 {
+                let isVerified = {
+                    MountManager.isVerifiedEngineProcess(
+                        pid: session.pid,
+                        expectedEnginePath: "montserrat-mapper",
+                        expectedEngineName: "montserrat-mapper"
+                    ) ||
+                    MountManager.isVerifiedEngineProcess(
+                        pid: session.pid,
+                        expectedEnginePath: "apple-explorer-mount",
+                        expectedEngineName: "apple-explorer-mount"
+                    )
+                }
+                if isVerified() {
+                    kill(session.pid, SIGTERM)
+                    let deadline = Date().addingTimeInterval(1.5)
+                    while Date() < deadline {
+                        if kill(session.pid, 0) != 0 { break }
+                        usleep(50_000)
+                    }
+                    if kill(session.pid, 0) == 0 && isVerified() {
+                        kill(session.pid, SIGKILL)
+                    }
+                }
+            }
+
+            // 5. Never remove a live mount point or non-empty directory
+            if !MountTable.isMountPoint(canonMapper) {
+                let contents = (try? FileManager.default.contentsOfDirectory(atPath: session.mapperMountPoint)) ?? []
+                if contents.isEmpty {
+                    try? FileManager.default.removeItem(atPath: session.mapperMountPoint)
+                }
+            }
             removeSession(id: session.id)
         }
     }

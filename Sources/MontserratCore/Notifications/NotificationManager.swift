@@ -48,8 +48,8 @@ public enum NotificationEventType: Sendable {
 public final class NotificationManager: @unchecked Sendable {
     public static let shared = NotificationManager()
 
-    private var authorized: Bool = false
     private let center: UNUserNotificationCenter?
+    private static let appleScriptQueue = DispatchQueue(label: "com.cwmoriarty.montserrat.notifications", qos: .utility)
 
     private init() {
         if Bundle.main.bundleIdentifier != nil {
@@ -61,9 +61,7 @@ public final class NotificationManager: @unchecked Sendable {
 
     public func requestAuthorization() {
         guard let center = self.center else { return }
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            self.authorized = granted
-        }
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     public func post(event: NotificationEventType) {
@@ -80,9 +78,8 @@ public final class NotificationManager: @unchecked Sendable {
             )
 
             center.add(request) { error in
-                if let error = error {
+                if error != nil {
                     Self.dispatchViaAppleScript(title: event.title, body: event.body)
-                    _ = error
                 }
             }
         } else {
@@ -106,10 +103,22 @@ public final class NotificationManager: @unchecked Sendable {
     }
 
     private static func dispatchViaAppleScript(title: String, body: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = appleScriptArguments(title: title, body: body)
-
-        try? process.run()
+        // Root LaunchDaemons have no Aqua GUI session; never spawn osascript as root.
+        guard !PrivilegeManager.isRoot else { return }
+        let args = appleScriptArguments(title: title, body: body)
+        appleScriptQueue.async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = args
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                // Best-effort notification delivery
+            }
+        }
     }
 }

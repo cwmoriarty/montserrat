@@ -23,6 +23,7 @@ public final class DiskWatcher: @unchecked Sendable {
         #if canImport(DiskArbitration)
         lock.lock()
         defer { lock.unlock() }
+        stopLocked()
         self.callback = onEvent
         guard let session = DASessionCreate(kCFAllocatorDefault),
               let runLoop = CFRunLoopGetCurrent() else { return }
@@ -36,7 +37,7 @@ public final class DiskWatcher: @unchecked Sendable {
             let watcher = Unmanaged<DiskWatcher>.fromOpaque(ctx).takeUnretainedValue()
             if let bsdName = DADiskGetBSDName(disk) {
                 let name = String(cString: bsdName)
-                watcher.callback?(name, .appeared)
+                watcher.deliver(bsdName: name, event: .appeared)
             }
         }
 
@@ -45,7 +46,7 @@ public final class DiskWatcher: @unchecked Sendable {
             let watcher = Unmanaged<DiskWatcher>.fromOpaque(ctx).takeUnretainedValue()
             if let bsdName = DADiskGetBSDName(disk) {
                 let name = String(cString: bsdName)
-                watcher.callback?(name, .disappeared)
+                watcher.deliver(bsdName: name, event: .disappeared)
             }
         }
 
@@ -55,10 +56,15 @@ public final class DiskWatcher: @unchecked Sendable {
         #endif
     }
 
-    public func stop() {
-        #if canImport(DiskArbitration)
+    private func deliver(bsdName: String, event: DiskEvent) {
         lock.lock()
-        defer { lock.unlock() }
+        let cb = self.callback
+        lock.unlock()
+        cb?(bsdName, event)
+    }
+
+    private func stopLocked() {
+        #if canImport(DiskArbitration)
         if let session = session {
             if let runLoop = scheduledRunLoop ?? CFRunLoopGetCurrent() {
                 DASessionUnscheduleFromRunLoop(session, runLoop, CFRunLoopMode.defaultMode.rawValue)
@@ -67,6 +73,14 @@ public final class DiskWatcher: @unchecked Sendable {
             self.scheduledRunLoop = nil
         }
         self.callback = nil
+        #endif
+    }
+
+    public func stop() {
+        #if canImport(DiskArbitration)
+        lock.lock()
+        defer { lock.unlock() }
+        stopLocked()
         #endif
     }
 

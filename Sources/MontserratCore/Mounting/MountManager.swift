@@ -295,20 +295,10 @@ public final class MountManager: @unchecked Sendable {
             }
         }
 
-        // 3. Determine Mount Point
+        // 3. Determine Mount Point (strictly sanitize untrusted volume labels to prevent path traversal or option injection)
         let rawLabel = probeResult?.label ?? volInfo?.fileSystem.label ??
                        (isBlockDevice ? URL(fileURLWithPath: targetPath).lastPathComponent : "MontserratDisk")
-        let sanitizedLabel = rawLabel
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: "\\", with: "-")
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: ":", with: "-")
-            .replacingOccurrences(of: ",", with: "_")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\0", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let volumeLabel = sanitizedLabel.isEmpty ? "MontserratDisk" : sanitizedLabel
+        let volumeLabel = BackupBundleManager.sanitizeVolumeLabel(rawLabel, fallback: "MontserratDisk")
 
         let targetMountPoint: URL
         var createdMountPoint = false
@@ -326,7 +316,16 @@ public final class MountManager: @unchecked Sendable {
             targetMountPoint = candidate
         }
 
-        if !FileManager.default.fileExists(atPath: targetMountPoint.path) {
+        var isDirFlag: ObjCBool = false
+        if FileManager.default.fileExists(atPath: targetMountPoint.path, isDirectory: &isDirFlag) {
+            guard isDirFlag.boolValue else {
+                throw MontserratError.mountFailed(targetPath, details: "Mount point \(targetMountPoint.path) exists and is not a directory.")
+            }
+            let existingCanon = MountTable.canonicalPath(targetMountPoint.path)
+            if MountTable.isMountPoint(existingCanon) {
+                throw MontserratError.mountFailed(targetPath, details: "Mount point \(existingCanon) already has an active filesystem mounted.")
+            }
+        } else {
             try FileManager.default.createDirectory(at: targetMountPoint, withIntermediateDirectories: true)
             createdMountPoint = true
         }
@@ -685,8 +684,13 @@ public final class MountManager: @unchecked Sendable {
             umountArgs.append(mountPoint)
             let fallbackResult = try CommandRunner.run("/sbin/umount", arguments: umountArgs)
             guard fallbackResult.isSuccess else {
-                let errText = fallbackResult.stderr.isEmpty ? fallbackResult.stdout : fallbackResult.stderr
-                throw MontserratError.unmountFailed(mountPoint, details: errText)
+                let details = [
+                    result.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
+                    result.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                    fallbackResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
+                    fallbackResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                ].filter { !$0.isEmpty }.joined(separator: "; ")
+                throw MontserratError.unmountFailed(mountPoint, details: details)
             }
         }
 

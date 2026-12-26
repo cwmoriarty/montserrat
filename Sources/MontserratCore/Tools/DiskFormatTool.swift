@@ -27,33 +27,104 @@ public struct FormatOptions: Sendable {
 }
 
 public enum DiskFormatTool {
+    /// Sanitizes a volume label for mkfs tools, preventing control characters and leading-dash option injection.
+    public static func sanitizeFormatLabel(_ raw: String, fallback: String = "Montserrat") -> String {
+        var cleaned = String(raw.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) && scalar.value >= 0x20 && scalar.value != 0x7F
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("-") {
+            cleaned.removeFirst()
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    private static func combinedDiagnostics(_ result: CommandResult) -> String {
+        let parts = [result.stdout, result.stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.joined(separator: "\n")
+    }
+
+    /// Resolves mke2fs.conf using safe precedence: app bundle / executable-relative first,
+    /// privileged support dir next, system/Homebrew paths after, and CWD only when non-root.
+    internal static func resolveMke2fsConfigPath(isRoot: Bool = PrivilegeManager.isRoot) -> String? {
+        var confCandidates: [String] = []
+        if let resDir = Bundle.main.resourceURL?.path {
+            confCandidates.append("\(resDir)/conf/mke2fs.conf")
+        }
+        if let execURL = Bundle.main.executableURL {
+            let rawDir = execURL.deletingLastPathComponent().path
+            let resolvedDir = execURL.resolvingSymlinksInPath().deletingLastPathComponent().path
+            for execDir in (rawDir == resolvedDir ? [rawDir] : [rawDir, resolvedDir]) {
+                confCandidates.append("\(execDir)/../conf/mke2fs.conf")
+                confCandidates.append("\(execDir)/../Resources/conf/mke2fs.conf")
+                confCandidates.append("\(execDir)/../share/montserrat/conf/mke2fs.conf")
+            }
+        }
+        confCandidates.append(contentsOf: [
+            "\(EngineRegistry.privilegedSupportDir)/conf/mke2fs.conf",
+            "/Applications/Montserrat.app/Contents/Resources/conf/mke2fs.conf",
+            "/opt/homebrew/opt/montserrat/conf/mke2fs.conf",
+            "/opt/homebrew/share/montserrat/conf/mke2fs.conf",
+            "/usr/local/share/montserrat/conf/mke2fs.conf",
+            "/etc/mke2fs.conf"
+        ])
+        if !isRoot {
+            let currentDir = FileManager.default.currentDirectoryPath
+            confCandidates.append("\(currentDir)/dist/conf/mke2fs.conf")
+            confCandidates.append("\(currentDir)/engines/conf/mke2fs.conf")
+        }
+        let fm = FileManager.default
+        return confCandidates.first { path in
+            guard fm.fileExists(atPath: path) else { return false }
+            if isRoot {
+                #if canImport(Darwin)
+                var st = stat()
+                guard stat(path, &st) == 0, (st.st_mode & S_IWOTH) == 0 else { return false }
+                #endif
+            }
+            return true
+        }
+    }
+
     /// Formats a target partition or disk image with specified filesystem options.
     /// Refuses to format internal/protected disks or currently mounted volumes.
     public static func format(target: String, options: FormatOptions) throws -> CommandResult {
         let normalizedTarget = DiskProbe.normalizeTargetPath(target)
-        if MountManager.shared.isTargetMounted(normalizedTarget) {
-            throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before formatting.")
+        let safeTarget = normalizedTarget.hasPrefix("/")
+            ? normalizedTarget
+            : URL(fileURLWithPath: normalizedTarget).path
+        let safeOptions = FormatOptions(
+            type: options.type,
+            label: sanitizeFormatLabel(options.label),
+            blockSize: options.blockSize,
+            force: options.force,
+            isFlashOptimized: options.isFlashOptimized
+        )
+        if MountManager.shared.isTargetMounted(safeTarget) {
+            throw MontserratError.mountFailed(safeTarget, details: "Volume is currently mounted. Unmount \(safeTarget) before formatting.")
         }
 
-        let isBlockDevice = DiskProbe.isDevicePath(normalizedTarget)
+        let isBlockDevice = DiskProbe.isDevicePath(safeTarget)
         if isBlockDevice {
-            let validated = try SafetyPolicy.validateBlockDevice(target: normalizedTarget)
+            let validated = try SafetyPolicy.validateBlockDevice(target: safeTarget)
             if let vol = validated.volume, vol.isMounted {
-                throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before formatting.")
+                throw MontserratError.mountFailed(safeTarget, details: "Volume is currently mounted. Unmount \(safeTarget) before formatting.")
             }
         }
 
-        switch options.type {
+        switch safeOptions.type {
         case .ext2, .ext3, .ext4:
-            return try formatExt(target: normalizedTarget, options: options)
+            return try formatExt(target: safeTarget, options: safeOptions)
         case .ntfs:
-            return try formatNtfs(target: normalizedTarget, options: options)
+            return try formatNtfs(target: safeTarget, options: safeOptions)
         case .xfs:
-            return try formatCowFS(target: normalizedTarget, kind: COWFS_KIND_XFS, binaryName: "mkxfs", defaultUnit: 4096, options: options)
+            return try formatCowFS(target: safeTarget, kind: COWFS_KIND_XFS, binaryName: "mkxfs", defaultUnit: 4096, options: safeOptions)
         case .btrfs:
-            return try formatCowFS(target: normalizedTarget, kind: COWFS_KIND_BTRFS, binaryName: "mkbtrfs", defaultUnit: 16384, options: options)
+            return try formatCowFS(target: safeTarget, kind: COWFS_KIND_BTRFS, binaryName: "mkbtrfs", defaultUnit: 16384, options: safeOptions)
         default:
-            throw MontserratError.unsupportedFileSystem("Formatting as \(options.type.displayName) is not supported.")
+            throw MontserratError.unsupportedFileSystem("Formatting as \(safeOptions.type.displayName) is not supported.")
         }
     }
 
@@ -74,8 +145,13 @@ public enum DiskFormatTool {
         zeros.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while offset < totalBytes {
-                let written = Darwin.pwrite(fd, base, chunkSize, offset)
-                if written <= 0 {
+                let toWrite = min(chunkSize, totalBytes - Int(offset))
+                let written = Darwin.pwrite(fd, base, toWrite, offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if written == 0 {
                     break
                 }
                 offset += off_t(written)
@@ -125,33 +201,13 @@ public enum DiskFormatTool {
         args.append(target)
 
         var env: [String: String]? = nil
-        let currentDir = FileManager.default.currentDirectoryPath
-        var confCandidates = [
-            "\(EngineRegistry.privilegedSupportDir)/conf/mke2fs.conf",
-            "/usr/local/share/montserrat/conf/mke2fs.conf",
-            "/opt/homebrew/opt/montserrat/conf/mke2fs.conf",
-            "/opt/homebrew/share/montserrat/conf/mke2fs.conf"
-        ]
-        if let resDir = Bundle.main.resourceURL?.path {
-            confCandidates.append("\(resDir)/conf/mke2fs.conf")
-        }
-        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path {
-            confCandidates.append("\(execDir)/../conf/mke2fs.conf")
-            confCandidates.append("\(execDir)/../Resources/conf/mke2fs.conf")
-        }
-        confCandidates.append(contentsOf: [
-            "\(currentDir)/dist/conf/mke2fs.conf",
-            "\(currentDir)/engines/conf/mke2fs.conf",
-            "/etc/mke2fs.conf"
-        ])
-
-        if let confPath = confCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+        if let confPath = resolveMke2fsConfigPath() {
             env = ["MKE2FS_CONFIG": confPath]
         }
 
         let result = try CommandRunner.run(mke2fs, arguments: args, environment: env)
         guard result.isSuccess else {
-            throw MontserratError.commandFailed("mke2fs", exitCode: result.exitCode, output: result.stderr.isEmpty ? result.stdout : result.stderr)
+            throw MontserratError.commandFailed("mke2fs", exitCode: result.exitCode, output: combinedDiagnostics(result))
         }
         return result
     }
@@ -174,7 +230,7 @@ public enum DiskFormatTool {
 
         let result = try CommandRunner.run(mkntfs, arguments: args)
         guard result.isSuccess else {
-            throw MontserratError.commandFailed("mkntfs", exitCode: result.exitCode, output: result.stderr.isEmpty ? result.stdout : result.stderr)
+            throw MontserratError.commandFailed("mkntfs", exitCode: result.exitCode, output: combinedDiagnostics(result))
         }
         return result
     }
@@ -203,7 +259,7 @@ public enum DiskFormatTool {
             args.append(contentsOf: ["-L", options.label, "-b", "\(unitSize)", target])
             let result = try CommandRunner.run(bin, arguments: args)
             guard result.isSuccess else {
-                throw MontserratError.commandFailed(binaryName, exitCode: result.exitCode, output: result.stderr.isEmpty ? result.stdout : result.stderr)
+                throw MontserratError.commandFailed(binaryName, exitCode: result.exitCode, output: combinedDiagnostics(result))
             }
             return result
         }

@@ -62,7 +62,7 @@ public enum SafetyPolicy {
             if isReservedInternalDiskName(wholeBsd) {
                 throw MontserratError.internalDiskProtected("\(canonical) is a reserved internal system disk.")
             }
-            throw MontserratError.diskNotFound("Unable to inspect device \(canonical) via diskutil; failing closed.")
+            throw MontserratError.diskNotFound("Unable to inspect device \(canonical) via DiskArbitration/IOKit; failing closed.")
         }
 
         try validate(disk: disk, volume: vol)

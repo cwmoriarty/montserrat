@@ -76,7 +76,7 @@ public enum RecoveryHandoff {
         let report = RecoveryHandoffReport(
             schemaVersion: 1,
             generatedAt: nowStr,
-            sourceTool: "Montserrat 1.7.2",
+            sourceTool: "Montserrat \(MontserratVersion.runtimeVersion)",
             target: normalizedTarget,
             wholeDiskTarget: wholeDiskTarget,
             detectedFileSystem: probe?.fileSystem.rawValue,

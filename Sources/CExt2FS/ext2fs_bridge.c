@@ -499,7 +499,9 @@ static int readdir_iterator(ext2_ino_t dir, int entry, struct ext2_dir_entry *di
 
     char name[EXT2_NAME_LEN + 1];
     int len = ext2fs_dirent_name_len(dirent);
-    memcpy(name, dirent->name, len);
+    if (len < 0) len = 0;
+    if (len > EXT2_NAME_LEN) len = EXT2_NAME_LEN;
+    memcpy(name, dirent->name, (size_t)len);
     name[len] = '\0';
 
     uint8_t file_type = 0;
@@ -679,6 +681,9 @@ int ext4_bridge_readlink(ext4_context_t *ctx, uint64_t ino, char *buf, size_t bu
     ext2fs_file_close(file);
     pthread_mutex_unlock(&ctx->lock);
 
+    if ((size_t)got >= buflen) {
+        got = (unsigned int)(buflen - 1);
+    }
     buf[got] = '\0';
     if (out_len) *out_len = got;
     return err ? -EIO : 0;

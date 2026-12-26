@@ -13,6 +13,7 @@ public final class AppModel: ObservableObject {
     @Published public var useFakeroot: Bool = false
     @Published public var daemonLoaded: Bool = false
     @Published public var daemonOutdated: Bool = false
+    @Published public var availableUpdate: ReleaseUpdate? = nil
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
@@ -31,7 +32,7 @@ public final class AppModel: ObservableObject {
     private var pendingAppearedBSDNames: [String] = []
 
     public var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.7.2"
+        MontserratVersion.runtimeVersion
     }
 
     public init() {
@@ -39,6 +40,22 @@ public final class AppModel: ObservableObject {
         SyncManager.shared.start()
         refresh()
         startWatcher()
+        checkForUpdates()
+    }
+
+    public func checkForUpdates(force: Bool = false) {
+        let current = appVersion
+        Task.detached {
+            let update = await UpdateChecker.checkForUpdates(currentVersion: current, force: force)
+            await MainActor.run { [weak self] in
+                self?.availableUpdate = update
+            }
+        }
+    }
+
+    public func openUpdateReleasePage() {
+        guard let url = availableUpdate?.releaseURL else { return }
+        NSWorkspace.shared.open(url)
     }
 
     public func clearError() {
@@ -170,6 +187,24 @@ public final class AppModel: ObservableObject {
         throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
     }
 
+    private nonisolated static func combinedCLIOutput(_ res: CommandResult) -> String {
+        let parts = [res.stdout, res.stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.joined(separator: "\n")
+    }
+
+    private nonisolated static func parseMountedPath(from stdout: String) -> String? {
+        for line in stdout.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Successfully mounted at:") {
+                let value = trimmed.dropFirst("Successfully mounted at:".count).trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
     private nonisolated static func runPrivilegedCLI(arguments: [String], stdinContent: String? = nil) throws -> CommandResult {
         let cliPath = try resolvePrivilegedCLIPath()
         let baseCommand = ([cliPath] + arguments)
@@ -179,8 +214,7 @@ public final class AppModel: ObservableObject {
         guard let stdinContent else {
             let res = try PrivilegeManager.runPrivileged(command: baseCommand)
             guard res.isSuccess else {
-                let output = res.stderr.isEmpty ? res.stdout : res.stderr
-                throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: res.exitCode, output: output)
+                throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: res.exitCode, output: combinedCLIOutput(res))
             }
             return res
         }
@@ -229,8 +263,7 @@ public final class AppModel: ObservableObject {
         let command = "\(baseCommand) < \(PrivilegeManager.escapeShellArgument(tempURL.path))"
         let res = try PrivilegeManager.runPrivileged(command: command)
         guard res.isSuccess else {
-            let output = res.stderr.isEmpty ? res.stdout : res.stderr
-            throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: res.exitCode, output: output)
+            throw MontserratError.commandFailed("montserrat \(arguments.first ?? "")", exitCode: res.exitCode, output: combinedCLIOutput(res))
         }
         return res
     }
@@ -250,12 +283,13 @@ public final class AppModel: ObservableObject {
                         args.append("--rw")
                     }
                     if fakeroot { args.append("--fakeroot") }
-                    _ = try Self.runPrivilegedCLI(arguments: args)
+                    let res = try Self.runPrivilegedCLI(arguments: args)
+                    let mountedPath = Self.parseMountedPath(from: res.stdout) ?? "/Volumes"
                     await MainActor.run {
-                        self.log("Mounted \(target) via administrator authorization")
-                        self.statusMessage = "Mounted \(target)"
+                        self.log("Mounted \(target) at \(mountedPath)")
+                        self.statusMessage = "Mounted at \(mountedPath)"
                         NotificationManager.shared.post(
-                            event: .volumeMounted(volume: target, fsKind: "Montserrat", mountPoint: "/Volumes")
+                            event: .volumeMounted(volume: target, fsKind: "Montserrat", mountPoint: mountedPath)
                         )
                         self.refresh()
                     }
@@ -329,12 +363,13 @@ public final class AppModel: ObservableObject {
                     for extra in extraDevices {
                         args.append(contentsOf: ["--extra-dev", extra])
                     }
-                    _ = try Self.runPrivilegedCLI(arguments: args)
+                    let res = try Self.runPrivilegedCLI(arguments: args)
+                    let mountedPath = Self.parseMountedPath(from: res.stdout) ?? "/Volumes"
                     await MainActor.run {
-                        self.log("Mounted \(kindLabel) pool (\(targetDescriptor)) via administrator authorization")
-                        self.statusMessage = "Mounted \(kindLabel) pool"
+                        self.log("Mounted \(kindLabel) pool (\(targetDescriptor)) at \(mountedPath)")
+                        self.statusMessage = "Mounted at \(mountedPath)"
                         NotificationManager.shared.post(
-                            event: .volumeMounted(volume: targetDescriptor, fsKind: kindLabel, mountPoint: "/Volumes")
+                            event: .volumeMounted(volume: targetDescriptor, fsKind: kindLabel, mountPoint: mountedPath)
                         )
                         self.refresh()
                     }

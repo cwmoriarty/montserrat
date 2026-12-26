@@ -800,4 +800,82 @@ struct BugReviewRegressionTests {
         #expect(c?.count == 640)
         #expect(base.readCount == 1)
     }
+
+    @Test("v1.7.3: UpdateChecker semver comparison and trusted GitHub Releases payload validation")
+    func testUpdateCheckerSemverAndPayloadValidation() throws {
+        // Semver comparisons
+        #expect(UpdateChecker.isNewerVersion("1.7.4", than: "1.7.3") == true)
+        #expect(UpdateChecker.isNewerVersion("v1.10.0", than: "1.9.9") == true)
+        #expect(UpdateChecker.isNewerVersion("2.0.0", than: "1.99.99") == true)
+        #expect(UpdateChecker.isNewerVersion("1.7.3", than: "1.7.3") == false)
+        #expect(UpdateChecker.isNewerVersion("1.7.2", than: "1.7.3") == false)
+        #expect(UpdateChecker.isNewerVersion("1.7.4-rc1", than: "1.7.3") == false)
+        #expect(UpdateChecker.isNewerVersion("invalid", than: "1.7.3") == false)
+
+        // Valid newer release payload
+        let validJSON = """
+        {
+          "tag_name": "v1.8.0",
+          "html_url": "https://github.com/cwmoriarty/montserrat/releases/tag/v1.8.0",
+          "draft": false,
+          "prerelease": false,
+          "body": "Bug fixes"
+        }
+        """
+        let parsed = UpdateChecker.parseReleasePayload(Data(validJSON.utf8), currentVersion: "1.7.3")
+        #expect(parsed?.version == "1.8.0")
+        #expect(parsed?.releaseURL.absoluteString == "https://github.com/cwmoriarty/montserrat/releases/tag/v1.8.0")
+
+        // Reject untrusted URLs, drafts, and pre-releases
+        let untrustedJSON = """
+        {
+          "tag_name": "v1.9.0",
+          "html_url": "https://evil.example/montserrat",
+          "draft": false,
+          "prerelease": false
+        }
+        """
+        #expect(UpdateChecker.parseReleasePayload(Data(untrustedJSON.utf8), currentVersion: "1.7.3") == nil)
+
+        let prereleaseJSON = """
+        {
+          "tag_name": "v1.9.0",
+          "html_url": "https://github.com/cwmoriarty/montserrat/releases/tag/v1.9.0",
+          "draft": false,
+          "prerelease": true
+        }
+        """
+        #expect(UpdateChecker.parseReleasePayload(Data(prereleaseJSON.utf8), currentVersion: "1.7.3") == nil)
+    }
+
+    @Test("v1.7.3: Volume/format label sanitization, NFS tab filtering, and root mke2fs.conf safety")
+    func testDeepAuditHardening() throws {
+        // Volume label must block path traversal ("..", "."), dot-hidden names, leading dashes, control chars
+        #expect(BackupBundleManager.sanitizeVolumeLabel("..", fallback: "MontserratDisk") == "MontserratDisk")
+        #expect(BackupBundleManager.sanitizeVolumeLabel(".", fallback: "MontserratDisk") == "MontserratDisk")
+        #expect(BackupBundleManager.sanitizeVolumeLabel(".hidden", fallback: "MontserratDisk") == "hidden")
+        #expect(BackupBundleManager.sanitizeVolumeLabel("--volname=evil,allow_other", fallback: "MontserratDisk") == "volnameevilallow_other")
+        #expect(BackupBundleManager.sanitizeVolumeLabel(String(repeating: "A", count: 100), fallback: "MontserratDisk").count == 64)
+
+        // Format label must reject leading-dash option injection and control characters
+        #expect(DiskFormatTool.sanitizeFormatLabel("-F") == "F")
+        #expect(DiskFormatTool.sanitizeFormatLabel("---") == "Montserrat")
+        #expect(DiskFormatTool.sanitizeFormatLabel("Backup\n\r\tDisk") == "BackupDisk")
+
+        // NFSShareTool must remove tab-delimited as well as space-delimited exports
+        let exports = """
+        "/Volumes/LinuxData"\t-maproot=nobody -ro 127.0.0.1
+        /Volumes/OtherDrive -maproot=nobody -ro 127.0.0.1
+        """
+        let filtered = NFSShareTool.filterExports(content: exports, removingMountPoint: "/Volumes/LinuxData")
+        #expect(!filtered.contains("LinuxData"))
+        #expect(filtered.contains("OtherDrive"))
+
+        // Root mke2fs.conf lookup must never resolve to CWD when running as root
+        if let rootConf = DiskFormatTool.resolveMke2fsConfigPath(isRoot: true) {
+            let cwd = FileManager.default.currentDirectoryPath
+            #expect(!rootConf.hasPrefix("\(cwd)/dist/conf"))
+            #expect(!rootConf.hasPrefix("\(cwd)/engines/conf"))
+        }
+    }
 }

@@ -81,6 +81,7 @@ static int fd_io_read(void *io_ctx, uint64_t offset, size_t length, void *buffer
         size_t done = 0;
         while (done < length) {
             ssize_t r = pread(b->fd, dst + done, length - done, (off_t)(offset + done));
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return -EIO;
             done += (size_t)r;
         }
@@ -94,6 +95,7 @@ static int fd_io_read(void *io_ctx, uint64_t offset, size_t length, void *buffer
     size_t done = 0;
     while (done < a_len) {
         ssize_t r = pread(b->fd, tmp + done, a_len - done, (off_t)(a_start + done));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             free(tmp);
             return -EIO;
@@ -114,6 +116,7 @@ static int fd_io_write(void *io_ctx, uint64_t offset, size_t length, const void 
         size_t done = 0;
         while (done < length) {
             ssize_t w = pwrite(b->fd, src + done, length - done, (off_t)(offset + done));
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) return -EIO;
             done += (size_t)w;
         }
@@ -132,6 +135,7 @@ static int fd_io_write(void *io_ctx, uint64_t offset, size_t length, const void 
     size_t done = 0;
     while (done < a_len) {
         ssize_t w = pwrite(b->fd, tmp + done, a_len - done, (off_t)(a_start + done));
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
             free(tmp);
             return -EIO;

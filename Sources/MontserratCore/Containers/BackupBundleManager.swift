@@ -269,7 +269,13 @@ public final class BackupBundleManager: @unchecked Sendable {
             cleaned.removeFirst()
             cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return cleaned.isEmpty ? fallback : cleaned
+        if cleaned.count > 64 {
+            cleaned = String(cleaned.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return fallback
+        }
+        return cleaned
     }
 
     /// Mounts a `.sparsebundle`, `.backupbundle`, `.sparseimage`, `.dmg`, `Backups.backupdb` drive, or APFS snapshot timeline read-only.
@@ -327,7 +333,20 @@ public final class BackupBundleManager: @unchecked Sendable {
                 }
                 destURL = cand
             }
-            try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+            let createdDest: Bool
+            var isDirFlag: ObjCBool = false
+            if FileManager.default.fileExists(atPath: destURL.path, isDirectory: &isDirFlag) {
+                guard isDirFlag.boolValue else {
+                    throw MontserratError.mountFailed(target, details: "Mount point \(destURL.path) exists and is not a directory.")
+                }
+                if MountTable.isMountPoint(MountTable.canonicalPath(destURL.path)) {
+                    throw MontserratError.mountFailed(target, details: "Mount point \(destURL.path) already has an active filesystem mounted.")
+                }
+                createdDest = false
+            } else {
+                try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+                createdDest = true
+            }
 
             var args = ["-f"]
             if volumeIndex >= 0 {
@@ -343,14 +362,27 @@ public final class BackupBundleManager: @unchecked Sendable {
             let opts = "\(modeFlag),volname=\(baseLabel),uid=\(owner.uid),gid=\(owner.gid)"
             args.append(contentsOf: ["-o", opts, target, destURL.path])
 
+            let logFileURL = stateDir.appendingPathComponent("backup-\(baseLabel).log")
+            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+            let logFH = try? FileHandle(forWritingTo: logFileURL)
+
             let stdinPipe = Pipe()
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: aexMountBin)
             proc.arguments = args
             proc.standardInput = (password != nil) ? stdinPipe : FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try proc.run()
+            proc.standardOutput = logFH ?? FileHandle.nullDevice
+            proc.standardError = logFH ?? FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                try? logFH?.close()
+                if createdDest {
+                    try? FileManager.default.removeItem(at: destURL)
+                }
+                throw MontserratError.mountFailed(target, details: error.localizedDescription)
+            }
+            try? logFH?.close()
 
             if let password, let pwData = (password + "\n").data(using: .utf8) {
                 try? stdinPipe.fileHandleForWriting.write(contentsOf: pwData)
@@ -370,9 +402,20 @@ public final class BackupBundleManager: @unchecked Sendable {
                 pollDelay = min(pollDelay * 2.0, 0.15)
             }
             guard mounted else {
-                if proc.isRunning { proc.terminate() }
-                try? FileManager.default.removeItem(at: destURL)
-                throw MontserratError.mountFailed(target, details: "Timed out waiting for apple-explorer-mount on \(destURL.path).")
+                if proc.isRunning {
+                    proc.terminate()
+                    proc.waitUntilExit()
+                }
+                if createdDest && !MountTable.isMountPoint(destURL.path) {
+                    let contents = (try? FileManager.default.contentsOfDirectory(atPath: destURL.path)) ?? []
+                    if contents.isEmpty {
+                        try? FileManager.default.removeItem(at: destURL)
+                    }
+                }
+                let logDetail = ((try? String(contentsOf: logFileURL, encoding: .utf8)) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let suffix = logDetail.isEmpty ? "" : " Log: \(logDetail)"
+                throw MontserratError.mountFailed(target, details: "Failed to mount \(target) via apple-explorer-mount on \(destURL.path).\(suffix)")
             }
 
             let shortID = String(UUID().uuidString.prefix(8)).lowercased()

@@ -28,10 +28,10 @@ Montserrat source repository at https://github.com/cwmoriarty/montserrat.
    Source:  https://github.com/cwmoriarty/legacyfs/archive/refs/tags/v0.7.1.tar.gz
    SHA-256: b9d4a242c113d1e16c1c15bc10ea6f40d6971f1788a0dceb277c9eb27bc2519d
 
-4. apple-explorer 0.4.3 (libappleexplorer, apple-explorer, apple-explorer-mount)
+4. apple-explorer 0.4.4 (libappleexplorer, apple-explorer, apple-explorer-mount)
    License: MIT License
-   Source:  https://github.com/cwmoriarty/apple-explorer/archive/refs/tags/v0.4.3.tar.gz
-   SHA-256: 89e595fac439204e485c592efb914607a40bb06330953e6f84dfd6c6dc1476b0
+   Source:  https://github.com/cwmoriarty/apple-explorer/archive/refs/tags/v0.4.4.tar.gz
+   SHA-256: 391d2a29727421d5b0a077a08b5a3178e6951bc4df6e0f48d42cd4a3410b6295
 
 Optional External Dependencies (Not Bundled):
 - FUSE-T (https://www.fuse-t.org/): Installed separately by the user when needed

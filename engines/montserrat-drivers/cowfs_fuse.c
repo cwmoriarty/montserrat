@@ -6,6 +6,7 @@
 #include "cowfs_bridge.h"
 #include <errno.h>
 #include <fuse.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,6 +256,7 @@ static int cf_utimens(const char *path, const struct timespec tv[2], struct fuse
 
 static int cf_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
     if (offset < 0) return -EINVAL;
+    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
     uint64_t ino = (fi && fi->fh != 0) ? fi->fh : 0;
     int rc = 0;
     if (ino == 0) rc = cowfs_lookup_path(g_state.fs, path, &ino);
@@ -267,6 +269,7 @@ static int cf_read(const char *path, char *buf, size_t size, off_t offset, struc
 static int cf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
     if (g_state.read_only) return -EROFS;
     if (offset < 0) return -EINVAL;
+    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
     uint64_t ino = (fi && fi->fh != 0) ? fi->fh : 0;
     int rc = 0;
     if (ino == 0) rc = cowfs_lookup_path(g_state.fs, path, &ino);
@@ -363,7 +366,9 @@ static void filter_mount_options(const char *raw_opts, char *out_opts, size_t ou
             if (strncmp(tok, "volname=", 8) == 0) continue;
 #endif
             size_t cur = strlen(out_opts);
-            snprintf(out_opts + cur, out_cap - cur, "%s%s", cur ? "," : "", tok);
+            if (cur + 1U < out_cap) {
+                snprintf(out_opts + cur, out_cap - cur, "%s%s", cur ? "," : "", tok);
+            }
         }
     }
     free(copy);
@@ -389,7 +394,7 @@ int main(int argc, char **argv) {
         } else if (strncmp(a, "-o", 2) == 0 && a[2] != '\0') {
             filter_mount_options(a + 2, extra_opts, sizeof(extra_opts));
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("%s 1.1.0 (Montserrat CCowFS)\n", argv[0]);
+            printf("%s 1.7.3 (Montserrat CCowFS)\n", argv[0]);
             return 0;
         } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             printf("Usage: %s [-f] [-r] [-o options] <device|image> <mountpoint>\n", argv[0]);

@@ -30,10 +30,20 @@ public struct RepairResult: Sendable {
 }
 
 public enum DiskRepairTool {
+    private static func combinedOutput(stdout: String, stderr: String) -> String {
+        let parts = [stdout, stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.joined(separator: "\n")
+    }
+
     /// Runs filesystem check or repair (e2fsck for ext2/3/4, ntfsfix for ntfs).
     /// When autoFix is false, operates strictly in read-only inspection mode (-n).
     public static func repair(target: String, force: Bool = false, autoFix: Bool = true, superblockBlock: UInt64? = nil) throws -> RepairResult {
-        let normalizedTarget = DiskProbe.normalizeTargetPath(target)
+        let rawNormalized = DiskProbe.normalizeTargetPath(target)
+        let normalizedTarget = rawNormalized.hasPrefix("/")
+            ? rawNormalized
+            : URL(fileURLWithPath: rawNormalized).path
         if MountManager.shared.isTargetMounted(normalizedTarget) {
             throw MontserratError.mountFailed(normalizedTarget, details: "Volume is currently mounted. Unmount \(normalizedTarget) before checking or repairing.")
         }
@@ -91,7 +101,7 @@ public enum DiskRepairTool {
         let errorsCorrected = autoFix && ((code & 1) != 0 || (code & 2) != 0)
         let errorsUncorrected = (code & 4) != 0
 
-        let output = result.stdout.isEmpty ? result.stderr : result.stdout
+        let output = combinedOutput(stdout: result.stdout, stderr: result.stderr)
 
         return RepairResult(
             success: code == 0 || (autoFix && (code == 1 || code == 2)),
@@ -112,7 +122,7 @@ public enum DiskRepairTool {
         let flag = autoFix ? "-d" : "-n"
         let result = try CommandRunner.run(ntfsfix, arguments: [flag, target])
         let code = result.exitCode
-        let output = result.stdout.isEmpty ? result.stderr : result.stdout
+        let output = combinedOutput(stdout: result.stdout, stderr: result.stderr)
 
         return RepairResult(
             success: code == 0,
@@ -137,7 +147,7 @@ public enum DiskRepairTool {
             args.append(target)
             let result = try CommandRunner.run(bin, arguments: args)
             let code = result.exitCode
-            let output = result.stdout.isEmpty ? result.stderr : result.stdout
+            let output = combinedOutput(stdout: result.stdout, stderr: result.stderr)
             return RepairResult(
                 success: code == 0 || (autoFix && code == 1),
                 exitCode: code,

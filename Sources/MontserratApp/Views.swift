@@ -46,6 +46,17 @@ struct DiskMenuView: View {
                     .background(Color(NSColor.quaternaryLabelColor))
                     .cornerRadius(4)
 
+                if let update = model.availableUpdate {
+                    Button("Update v\(update.version)") {
+                        model.openUpdateReleasePage()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .help("Download Montserrat v\(update.version) from GitHub Releases")
+                }
+
                 Spacer()
 
                 Button(action: { model.refresh() }) {
@@ -254,7 +265,7 @@ struct DiskMenuView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .frame(width: 380)
+        .frame(width: 400)
         .alert("Check and Repair Volume?", isPresented: $showingRepairConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Check and Repair", role: .destructive) {

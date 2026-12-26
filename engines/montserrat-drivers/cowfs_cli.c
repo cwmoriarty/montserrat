@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "-f") == 0 || strcmp(a, "-F") == 0 || strcmp(a, "-q") == 0) {
             /* Force / quiet flags accepted */
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("%s (%s formatter, Montserrat 1.1.0)\n", argv[0], fs_name);
+            printf("%s (%s formatter, Montserrat 1.7.3)\n", argv[0], fs_name);
             return 0;
         } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             printf("Usage: %s [-f] [-L label] [-b size] <device|image>\n", argv[0]);
@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) {
             /* Force check even when clean */
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("%s (%s consistency checker, Montserrat 1.1.0)\n", argv[0], fs_name);
+            printf("%s (%s consistency checker, Montserrat 1.7.3)\n", argv[0], fs_name);
             return 0;
         } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             printf("Usage: %s [-n | -p] [-f] <device|image>\n", argv[0]);
