@@ -20,7 +20,7 @@ struct DiskMenuView: View {
     @State private var showingLUKSSheet = false
     @State private var luksTarget = ""
     @State private var luksPassphrase = ""
-    @State private var luksReadOnly = false
+    @State private var luksReadOnly = true
     @State private var showingRepairConfirmation = false
     @State private var repairTarget = ""
     @State private var showingPoolSheet = false
@@ -76,25 +76,23 @@ struct DiskMenuView: View {
 
             // Quick Controls Bar
             HStack(spacing: 10) {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { model.launchAtLoginEnabled },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10))
+                .help("Start Montserrat automatically when you log in")
+
+                Toggle("Auto-Mount", isOn: $model.autoMountEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 10))
+                    .help("Automatically mount supported drives while Montserrat is running")
+
                 Toggle("Fakeroot", isOn: $model.useFakeroot)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 10))
                     .help("Map ext2/3/4 file permissions to current user on mount")
-
-                if !model.daemonLoaded {
-                    Toggle("Auto-Mount", isOn: $model.autoMountEnabled)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10))
-                        .help("Automatically mount supported drives while menu bar app is running")
-                } else if model.daemonOutdated {
-                    Text("Daemon: Outdated")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.orange)
-                } else {
-                    Text("Daemon: Active")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.montserratAccent)
-                }
 
                 Spacer()
 
@@ -113,25 +111,29 @@ struct DiskMenuView: View {
                 .font(.system(size: 10))
                 .fixedSize()
                 .help("Mount a backup bundle, disk image, or multi-disk OpenZFS/Btrfs pool")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
 
-                if model.daemonLoaded && model.daemonOutdated {
-                    Button("Update Daemon") {
-                        model.updateDaemon()
+            if model.hasLegacyDaemon {
+                Divider()
+                HStack(spacing: 8) {
+                    Text("Legacy v1.x daemon detected")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.orange)
+
+                    Spacer()
+
+                    Button("Remove Legacy Daemon") {
+                        model.removeLegacyDaemon()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
                     .font(.system(size: 10))
-                } else {
-                    Button(model.daemonLoaded ? "Uninstall Daemon" : "Install Daemon") {
-                        model.toggleDaemonInstall()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .font(.system(size: 10))
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
 
             Divider()
 
@@ -536,11 +538,6 @@ struct VolumeRow: View {
                     Button("Mount Read-Only") {
                         model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
                     }
-                    if vol.fileSystem.kind == .btrfs {
-                        Button("Mount Btrfs Pool...") {
-                            onMountPool()
-                        }
-                    }
                     Button("Check (Read-Only)") {
                         model.checkReadOnly(target: "/dev/\(vol.bsdName)")
                     }
@@ -569,44 +566,6 @@ struct VolumeRow: View {
                 .menuStyle(.borderlessButton)
                 .frame(width: 14)
                 .accessibilityLabel("More Actions")
-            } else if vol.fileSystem.kind == .hfsplus {
-                Button("Mount Read-Only") {
-                    model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-
-                Menu {
-                    if model.canMountHFSPlusReadWrite(target: "/dev/\(vol.bsdName)") {
-                        Button("Mount Read-Write") {
-                            model.mount(target: "/dev/\(vol.bsdName)", readOnly: false, enableHFSPlusReadWrite: true)
-                        }
-                        Divider()
-                    }
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: "/dev/\(vol.bsdName)", preferPhotoRec: false)
-                        }
-                    }
-                    if model.photoRecNGPath != nil {
-                        Button("Carve Files (PhotoRec-NG)") {
-                            model.openInTestDiskNG(target: "/dev/\(vol.bsdName)", preferPhotoRec: true)
-                        }
-                    }
-                    if model.testDiskNGPath != nil || model.photoRecNGPath != nil {
-                        Divider()
-                    }
-                    Button("Format...") {
-                        onFormat()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .accessibilityLabel("More Actions")
             } else if vol.fileSystem.kind.isReadOnlySupported {
                 Button("Mount Read-Only") {
                     model.mount(target: "/dev/\(vol.bsdName)", readOnly: true)
@@ -618,6 +577,11 @@ struct VolumeRow: View {
                 Menu {
                     if vol.fileSystem.kind == .zfs {
                         Button("Mount ZFS Pool...") {
+                            onMountPool()
+                        }
+                        Divider()
+                    } else if vol.fileSystem.kind == .btrfs {
+                        Button("Mount Btrfs Pool...") {
                             onMountPool()
                         }
                         Divider()
@@ -785,8 +749,6 @@ struct FormatSheet: View {
 
                 Picker("Filesystem Type", selection: $type) {
                     Text("ext4 (Linux Standard)").tag(FileSystemKind.ext4)
-                    Text("XFS (Linux Server)").tag(FileSystemKind.xfs)
-                    Text("Btrfs (Linux Copy-on-Write)").tag(FileSystemKind.btrfs)
                     Text("ext3 (Linux Journaled)").tag(FileSystemKind.ext3)
                     Text("ext2 (Linux Legacy)").tag(FileSystemKind.ext2)
                     Text("NTFS (Windows Standard)").tag(FileSystemKind.ntfs)

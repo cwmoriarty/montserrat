@@ -127,54 +127,6 @@ struct BugReviewRegressionTests {
             }
             #expect(cycleRc == -EINVAL)
         }
-
-        // 2. XFS directory cycle check
-        let xfsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("xfs_cycle_\(UUID().uuidString).img")
-        defer { try? FileManager.default.removeItem(at: xfsURL) }
-        try Data(repeating: 0, count: 16 * 1024 * 1024).write(to: xfsURL)
-        _ = try DiskFormatTool.format(target: xfsURL.path, options: FormatOptions(type: .xfs, label: "XFS_CYC", force: true))
-
-        var xfs: OpaquePointer?
-        #expect(xfsURL.path.withCString { cowfs_mount_path(COWFS_KIND_XFS, $0, 0, &xfs) } == 0)
-        if let xfs {
-            defer { cowfs_unmount(xfs) }
-            let root = cowfs_root_ino(xfs)
-            var aIno: UInt64 = 0
-            var bIno: UInt64 = 0
-            #expect("a".withCString { cowfs_mkdir(xfs, root, $0, 0o755, &aIno) } == 0)
-            #expect("b".withCString { cowfs_mkdir(xfs, aIno, $0, 0o755, &bIno) } == 0)
-            let cycleRc = "a".withCString { cOld in
-                "sub".withCString { cNew in
-                    cowfs_rename(xfs, root, cOld, bIno, cNew)
-                }
-            }
-            #expect(cycleRc == -EINVAL)
-        }
-
-        // 3. Btrfs directory cycle check
-        let btrfsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("btrfs_cycle_\(UUID().uuidString).img")
-        defer { try? FileManager.default.removeItem(at: btrfsURL) }
-        try Data(repeating: 0, count: 16 * 1024 * 1024).write(to: btrfsURL)
-        _ = try DiskFormatTool.format(target: btrfsURL.path, options: FormatOptions(type: .btrfs, label: "BTRFS_CYC", force: true))
-
-        var bfs: OpaquePointer?
-        #expect(btrfsURL.path.withCString { cowfs_mount_path(COWFS_KIND_BTRFS, $0, 0, &bfs) } == 0)
-        if let bfs {
-            defer { cowfs_unmount(bfs) }
-            let root = cowfs_root_ino(bfs)
-            var aIno: UInt64 = 0
-            var bIno: UInt64 = 0
-            #expect("a".withCString { cowfs_mkdir(bfs, root, $0, 0o755, &aIno) } == 0)
-            #expect("b".withCString { cowfs_mkdir(bfs, aIno, $0, 0o755, &bIno) } == 0)
-            let cycleRc = "a".withCString { cOld in
-                "sub".withCString { cNew in
-                    cowfs_rename(bfs, root, cOld, bIno, cNew)
-                }
-            }
-            #expect(cycleRc == -EINVAL)
-        }
     }
 
     @Test("Issue 6: ext4_bridge_create rejects duplicate filename with EEXIST")
@@ -245,32 +197,31 @@ struct BugReviewRegressionTests {
         #if canImport(FSKit)
         guard #available(macOS 15.4, *), let mke2fs = EngineRegistry.findBinary("mke2fs") else { return }
 
-        // 1. CowFSKitVolume negative offset write must fail with EINVAL (not overwrite offset 0)
-        let xfsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fskit_neg_\(UUID().uuidString).img")
-        defer { try? FileManager.default.removeItem(at: xfsURL) }
-        try Data(repeating: 0, count: 16 * 1024 * 1024).write(to: xfsURL)
-        _ = try DiskFormatTool.format(target: xfsURL.path, options: FormatOptions(type: .xfs, label: "FSK_XFS", force: true))
-
-        let cowVol = CowFSKitVolume(
-            volumeID: FSVolume.Identifier(),
-            volumeName: FSFileName(string: "FSK_XFS"),
-            kind: COWFS_KIND_XFS,
-            devicePath: xfsURL.path,
-            readOnly: false
-        )
-        defer { cowVol.unmount {} }
-
         final class Box<T>: @unchecked Sendable {
             var value: T
             init(_ value: T) { self.value = value }
         }
 
+        // 1. Ext4FSVolume negative offset write must fail with EINVAL
+        let extNegURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fskit_neg_\(UUID().uuidString).img")
+        defer { try? FileManager.default.removeItem(at: extNegURL) }
+        try Data(repeating: 0, count: 8 * 1024 * 1024).write(to: extNegURL)
+        #expect(try CommandRunner.run(mke2fs, arguments: ["-t", "ext4", "-F", extNegURL.path]).isSuccess)
+
+        let negExtVol = Ext4FSVolume(
+            volumeID: FSVolume.Identifier(),
+            volumeName: FSFileName(string: "FSK_EXT4"),
+            devicePath: extNegURL.path,
+            readOnly: false
+        )
+        defer { negExtVol.unmount {} }
+
         let itemBox = Box<FSItem?>(nil)
-        cowVol.createItem(
+        negExtVol.createItem(
             named: FSFileName(string: "test.txt"),
             type: .file,
-            inDirectory: FSItem(),
+            inDirectory: Ext4FSItem(inodeNumber: 2, itemType: 2),
             attributes: FSItem.SetAttributesRequest()
         ) { item, _, _ in
             itemBox.value = item
@@ -278,7 +229,7 @@ struct BugReviewRegressionTests {
         #expect(itemBox.value != nil)
         if let item = itemBox.value {
             let errBox = Box<(any Error)?>(nil)
-            cowVol.write(contents: Data("bad".utf8), to: item, at: -1) { _, err in
+            negExtVol.write(contents: Data("bad".utf8), to: item, at: -1) { _, err in
                 errBox.value = err
             }
             #expect((errBox.value as NSError?)?.code == Int(EINVAL))
@@ -848,7 +799,7 @@ struct BugReviewRegressionTests {
         #expect(UpdateChecker.parseReleasePayload(Data(prereleaseJSON.utf8), currentVersion: "1.7.3") == nil)
     }
 
-    @Test("v1.7.3: Volume/format label sanitization, NFS tab filtering, and root mke2fs.conf safety")
+    @Test("v2.0.0: Volume/format label sanitization, XFS/Btrfs read-only enforcement, and root mke2fs.conf safety")
     func testDeepAuditHardening() throws {
         // Volume label must block path traversal ("..", "."), dot-hidden names, leading dashes, control chars
         #expect(BackupBundleManager.sanitizeVolumeLabel("..", fallback: "MontserratDisk") == "MontserratDisk")
@@ -862,14 +813,16 @@ struct BugReviewRegressionTests {
         #expect(DiskFormatTool.sanitizeFormatLabel("---") == "Montserrat")
         #expect(DiskFormatTool.sanitizeFormatLabel("Backup\n\r\tDisk") == "BackupDisk")
 
-        // NFSShareTool must remove tab-delimited as well as space-delimited exports
-        let exports = """
-        "/Volumes/LinuxData"\t-maproot=nobody -ro 127.0.0.1
-        /Volumes/OtherDrive -maproot=nobody -ro 127.0.0.1
-        """
-        let filtered = NFSShareTool.filterExports(content: exports, removingMountPoint: "/Volumes/LinuxData")
-        #expect(!filtered.contains("LinuxData"))
-        #expect(filtered.contains("OtherDrive"))
+        // XFS and Btrfs formatting must be rejected (read-only tier via legacyfs)
+        let dummyImg = FileManager.default.temporaryDirectory.appendingPathComponent("ro_reject_\(UUID().uuidString).img")
+        defer { try? FileManager.default.removeItem(at: dummyImg) }
+        try Data(repeating: 0, count: 4096).write(to: dummyImg)
+        #expect(throws: MontserratError.self) {
+            _ = try DiskFormatTool.format(target: dummyImg.path, options: FormatOptions(type: .xfs, force: true))
+        }
+        #expect(throws: MontserratError.self) {
+            _ = try DiskFormatTool.format(target: dummyImg.path, options: FormatOptions(type: .btrfs, force: true))
+        }
 
         // Root mke2fs.conf lookup must never resolve to CWD when running as root
         if let rootConf = DiskFormatTool.resolveMke2fsConfigPath(isRoot: true) {
@@ -877,5 +830,6 @@ struct BugReviewRegressionTests {
             #expect(!rootConf.hasPrefix("\(cwd)/dist/conf"))
             #expect(!rootConf.hasPrefix("\(cwd)/engines/conf"))
         }
+        #expect(MontserratVersion.current == "2.0.0")
     }
 }

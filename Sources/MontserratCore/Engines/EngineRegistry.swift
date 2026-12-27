@@ -7,8 +7,6 @@ public struct EnginePaths: Sendable {
     public let fuse2fs: String?
     public let ntfs3g: String?
     public let ntfsfix: String?
-    public let xfsfuse: String?
-    public let btrfsfuse: String?
     public let montserratMapper: String?
     public let legacyfs: String?
     public let legacyfsMount: String?
@@ -17,17 +15,11 @@ public struct EnginePaths: Sendable {
     public let mke2fs: String?
     public let e2fsck: String?
     public let mkntfs: String?
-    public let mkxfs: String?
-    public let xfsck: String?
-    public let mkbtrfs: String?
-    public let btrfsck: String?
 
     public init(
         fuse2fs: String? = nil,
         ntfs3g: String? = nil,
         ntfsfix: String? = nil,
-        xfsfuse: String? = nil,
-        btrfsfuse: String? = nil,
         montserratMapper: String? = nil,
         legacyfs: String? = nil,
         legacyfsMount: String? = nil,
@@ -35,17 +27,11 @@ public struct EnginePaths: Sendable {
         appleExplorerMount: String? = nil,
         mke2fs: String? = nil,
         e2fsck: String? = nil,
-        mkntfs: String? = nil,
-        mkxfs: String? = nil,
-        xfsck: String? = nil,
-        mkbtrfs: String? = nil,
-        btrfsck: String? = nil
+        mkntfs: String? = nil
     ) {
         self.fuse2fs = fuse2fs
         self.ntfs3g = ntfs3g
         self.ntfsfix = ntfsfix
-        self.xfsfuse = xfsfuse
-        self.btrfsfuse = btrfsfuse
         self.montserratMapper = montserratMapper
         self.legacyfs = legacyfs
         self.legacyfsMount = legacyfsMount
@@ -54,18 +40,11 @@ public struct EnginePaths: Sendable {
         self.mke2fs = mke2fs
         self.e2fsck = e2fsck
         self.mkntfs = mkntfs
-        self.mkxfs = mkxfs
-        self.xfsck = xfsck
-        self.mkbtrfs = mkbtrfs
-        self.btrfsck = btrfsck
     }
 }
 
 public enum EngineRegistry {
-    /// Privileged root-owned directory where the daemon and helper engines are staged.
-    public static let privilegedSupportDir = "/Library/Application Support/Montserrat"
-
-    /// Read-only FUSE driver aliases backed by `legacyfs-mount` (legacyfs v0.5.0).
+    /// Read-only FUSE driver aliases backed by `legacyfs-mount`.
     public static let legacyFSDriverAliases: [String] = [
         "fuse-reiserfs",
         "fuse-minix",
@@ -87,42 +66,18 @@ public enum EngineRegistry {
 
     /// Discovers paths for all available filesystem engines
     public static func discover(customSearchPaths: [String] = []) -> EnginePaths {
-        let fuse2fs = findBinary("fuse2fs", in: customSearchPaths)
-        let ntfs3g = findBinary("ntfs-3g", in: customSearchPaths)
-        let ntfsfix = findBinary("ntfsfix", in: customSearchPaths)
-        let xfsfuse = findBinary("xfsfuse", in: customSearchPaths)
-        let btrfsfuse = findBinary("btrfsfuse", in: customSearchPaths)
-        let montserratMapper = findBinary("montserrat-mapper", in: customSearchPaths)
-        let legacyfs = findBinary("legacyfs", in: customSearchPaths)
-        let legacyfsMount = findBinary("legacyfs-mount", in: customSearchPaths)
-        let appleExplorer = findBinary("apple-explorer", in: customSearchPaths)
-        let appleExplorerMount = findBinary("apple-explorer-mount", in: customSearchPaths)
-        let mke2fs = findBinary("mke2fs", in: customSearchPaths)
-        let e2fsck = findBinary("e2fsck", in: customSearchPaths)
-        let mkntfs = findBinary("mkntfs", in: customSearchPaths)
-        let mkxfs = findBinary("mkxfs", in: customSearchPaths)
-        let xfsck = findBinary("xfsck", in: customSearchPaths)
-        let mkbtrfs = findBinary("mkbtrfs", in: customSearchPaths)
-        let btrfsck = findBinary("btrfsck", in: customSearchPaths)
-
         return EnginePaths(
-            fuse2fs: fuse2fs,
-            ntfs3g: ntfs3g,
-            ntfsfix: ntfsfix,
-            xfsfuse: xfsfuse,
-            btrfsfuse: btrfsfuse,
-            montserratMapper: montserratMapper,
-            legacyfs: legacyfs,
-            legacyfsMount: legacyfsMount,
-            appleExplorer: appleExplorer,
-            appleExplorerMount: appleExplorerMount,
-            mke2fs: mke2fs,
-            e2fsck: e2fsck,
-            mkntfs: mkntfs,
-            mkxfs: mkxfs,
-            xfsck: xfsck,
-            mkbtrfs: mkbtrfs,
-            btrfsck: btrfsck
+            fuse2fs: findBinary("fuse2fs", in: customSearchPaths),
+            ntfs3g: findBinary("ntfs-3g", in: customSearchPaths),
+            ntfsfix: findBinary("ntfsfix", in: customSearchPaths),
+            montserratMapper: findBinary("montserrat-mapper", in: customSearchPaths),
+            legacyfs: findBinary("legacyfs", in: customSearchPaths),
+            legacyfsMount: findBinary("legacyfs-mount", in: customSearchPaths),
+            appleExplorer: findBinary("apple-explorer", in: customSearchPaths),
+            appleExplorerMount: findBinary("apple-explorer-mount", in: customSearchPaths),
+            mke2fs: findBinary("mke2fs", in: customSearchPaths),
+            e2fsck: findBinary("e2fsck", in: customSearchPaths),
+            mkntfs: findBinary("mkntfs", in: customSearchPaths)
         )
     }
 
@@ -133,8 +88,7 @@ public enum EngineRegistry {
         requireElevatedSafe: Bool? = nil
     ) -> String? {
         let isRunningAsRoot = (geteuid() == 0)
-        let isDaemonProcess = (ProcessInfo.processInfo.processName == "montserratd")
-        let mustBeRootOwned = (isRunningAsRoot && isDaemonProcess) || (requireRootOwned ?? false)
+        let mustBeRootOwned = requireRootOwned ?? false
         let mustBeElevatedSafe = mustBeRootOwned || isRunningAsRoot || (requireElevatedSafe ?? false)
 
         var searchDirs: [String] = []
@@ -142,15 +96,7 @@ public enum EngineRegistry {
             searchDirs.append(contentsOf: customPaths)
         }
 
-        // 1. For root daemon execution, always prefer root-owned staged binaries first.
-        if mustBeRootOwned {
-            searchDirs.append("\(privilegedSupportDir)/bin")
-            searchDirs.append("\(privilegedSupportDir)/engines/bin")
-            searchDirs.append("\(privilegedSupportDir)/engines/sbin")
-            searchDirs.append("/Library/PrivilegedHelperTools")
-        }
-
-        // 2. Application Bundle resource paths (Montserrat.app/Contents/Resources)
+        // 1. Application Bundle resource paths (Montserrat.app/Contents/Resources)
         if let resURL = Bundle.main.resourceURL {
             let resDir = resURL.path
             searchDirs.append("\(resDir)/bin")
@@ -158,7 +104,7 @@ public enum EngineRegistry {
             searchDirs.append("\(resDir)/engines/sbin")
         }
 
-        // 3. Executable-relative paths (Homebrew formula prefix, app bundle, install.sh prefix)
+        // 2. Executable-relative paths (Homebrew formula prefix, app bundle, install.sh prefix)
         if let execURL = Bundle.main.executableURL {
             let rawExecDir = execURL.deletingLastPathComponent().path
             let resolvedExecDir = execURL.resolvingSymlinksInPath().deletingLastPathComponent().path
@@ -182,15 +128,10 @@ public enum EngineRegistry {
             }
         }
 
-        // 4. Privileged root-owned fallback for non-daemon callers (avoid shadowing newer app/Homebrew installs)
-        if !mustBeRootOwned {
-            searchDirs.append("\(privilegedSupportDir)/bin")
-            searchDirs.append("\(privilegedSupportDir)/engines/bin")
-            searchDirs.append("\(privilegedSupportDir)/engines/sbin")
-            searchDirs.append("/Library/PrivilegedHelperTools")
-        }
-
-        // 4. Standard system and Homebrew prefixes
+        // 3. Standard system, app bundle, and Homebrew prefixes
+        searchDirs.append("/Applications/Montserrat.app/Contents/Resources/bin")
+        searchDirs.append("/Applications/Montserrat.app/Contents/Resources/engines/bin")
+        searchDirs.append("/Applications/Montserrat.app/Contents/Resources/engines/sbin")
         searchDirs.append("/usr/local/share/montserrat/engines/bin")
         searchDirs.append("/usr/local/share/montserrat/engines/sbin")
         searchDirs.append("/opt/homebrew/opt/montserrat/bin")
@@ -207,7 +148,7 @@ public enum EngineRegistry {
         searchDirs.append("/usr/bin")
         searchDirs.append("/bin")
 
-        // 5. Working directory build output (only for non-root, non-elevated development builds)
+        // 4. Working directory build output (only for non-root, non-elevated development builds)
         if !mustBeElevatedSafe {
             let currentDir = FileManager.default.currentDirectoryPath
             searchDirs.append("\(currentDir)/dist/bin")
@@ -463,8 +404,7 @@ public enum EngineRegistry {
             "/opt/homebrew/opt/montserrat/share/montserrat/FSKit/MontserratFSKit.appex",
             "/opt/homebrew/share/montserrat/FSKit/MontserratFSKit.appex",
             "/usr/local/opt/montserrat/FSKit/MontserratFSKit.appex",
-            "/usr/local/share/montserrat/FSKit/MontserratFSKit.appex",
-            "\(privilegedSupportDir)/FSKit/MontserratFSKit.appex"
+            "/usr/local/share/montserrat/FSKit/MontserratFSKit.appex"
         ])
         if geteuid() != 0 {
             let cwd = FileManager.default.currentDirectoryPath

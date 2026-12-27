@@ -3,7 +3,7 @@
 #   - ntfs-3g:            NTFS driver and ntfsprogs (mkntfs, ntfsfix, ntfslabel)
 #   - e2fsprogs:          fuse2fs, mke2fs, e2fsck, tune2fs, e2label, debugfs
 #   - legacyfs:           liblegacyfs.a, legacyfs, legacyfs-mount, and fuse-* aliases
-#   - montserrat-drivers: xfsfuse, btrfsfuse, mkxfs, mkbtrfs, xfsck, btrfsck, montserrat-mapper
+#   - montserrat-drivers: montserrat-mapper (LUKS1/2, LVM2, mdadm RAID, sparsebundle)
 #
 # Engine libraries are linked statically. The only dynamic runtime
 # dependency is FUSE-T located in /usr/local/lib.
@@ -174,7 +174,7 @@ build_montserrat_drivers() {
 	rm -rf "$drv_build"
 	mkdir -p "$drv_build"
 
-	log "Compiling montserrat-drivers (XFS, Btrfs, LUKS/Argon2id, Multi-PV LVM2, RAID, sparsebundle mapper) ($1)"
+	log "Compiling montserrat-drivers (LUKS/Argon2id, Multi-PV LVM2, RAID, sparsebundle mapper) ($1)"
 	make -C "$HERE/montserrat-drivers" -j"$JOBS" \
 		CC="cc -arch $1" \
 		BUILD="$drv_build" \
@@ -223,11 +223,10 @@ merge_archs() {
 report() {
 	local out="$DESTDIR$PREFIX" f
 	log "Binaries in $out: architectures and dynamic dependencies"
-	for f in "$out"/bin/ntfs-3g "$out"/bin/fuse2fs "$out"/bin/xfsfuse "$out"/bin/btrfsfuse \
+	for f in "$out"/bin/ntfs-3g "$out"/bin/fuse2fs \
 		"$out"/bin/montserrat-mapper "$out"/bin/legacyfs "$out"/bin/legacyfs-mount \
 		"$out"/bin/apple-explorer "$out"/bin/apple-explorer-mount \
-		"$out"/sbin/mkntfs "$out"/bin/ntfsfix "$out"/sbin/mke2fs "$out"/sbin/e2fsck \
-		"$out"/sbin/mkxfs "$out"/sbin/xfsck "$out"/sbin/mkbtrfs "$out"/sbin/btrfsck; do
+		"$out"/sbin/mkntfs "$out"/bin/ntfsfix "$out"/sbin/mke2fs "$out"/sbin/e2fsck; do
 		[ -x "$f" ] || continue
 		echo "${f#"$out"/} [$(lipo -archs "$f")]:"
 		otool -L "$f" | grep -v -e ':$' -e libSystem | sort -u || true

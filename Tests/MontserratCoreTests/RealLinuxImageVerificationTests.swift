@@ -91,37 +91,6 @@ struct RealLinuxImageVerificationTests {
         #expect(target == "small.txt", "[\(label)] symlink mismatch: got '\(target)'")
     }
 
-    private func readCowFSFile(_ fs: OpaquePointer, path: String) throws -> Data {
-        var ino: UInt64 = 0
-        let lRc = path.withCString { cowfs_lookup_path(fs, $0, &ino) }
-        #expect(lRc == 0, "cowfs_lookup_path(\(path)) failed with \(lRc)")
-        guard lRc == 0 else {
-            throw MontserratError.commandFailed("cowfs_lookup_path(\(path))", exitCode: lRc, output: "")
-        }
-
-        var attrs = cowfs_item_attrs_t()
-        let gRc = cowfs_getattr(fs, ino, &attrs)
-        #expect(gRc == 0)
-        let totalSize = Int(attrs.size)
-        var out = Data()
-        out.reserveCapacity(totalSize)
-        var offset: UInt64 = 0
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        while offset < attrs.size {
-            let want = min(chunk.count, Int(attrs.size - offset))
-            var got: Int = 0
-            let rRc = chunk.withUnsafeMutableBytes { raw in
-                cowfs_read(fs, ino, offset, want, raw.baseAddress, &got)
-            }
-            #expect(rRc == 0)
-            guard rRc == 0, got > 0 else { break }
-            out.append(contentsOf: chunk.prefix(got))
-            offset += UInt64(got)
-        }
-        #expect(out.count == totalSize)
-        return out
-    }
-
     private func readLegacyFSFile(_ fs: OpaquePointer, path: String) throws -> Data {
         var ino: UInt64 = 0
         let lRc = path.withCString { legacyfs_lookup_path(fs, $0, &ino) }
@@ -221,7 +190,7 @@ struct RealLinuxImageVerificationTests {
         try verifyExt4Context(validExt, expected: expected, label: label)
     }
 
-    @Test("Verify SuperblockProbe, CExt2FS, CCowFS, CLegacyFS, and LUKS2 (PBKDF2 & Argon2id) on real Linux kernel images")
+    @Test("Verify SuperblockProbe, CExt2FS, CLegacyFS, and LUKS2 (PBKDF2 & Argon2id) on real Linux kernel images")
     func testRealLinuxKernelImagesEndToEnd() throws {
         guard let dir = imagesDirectory() else {
             // Gracefully skip locally when MONTSERRAT_LINUX_IMAGES_DIR is not set;
@@ -272,28 +241,18 @@ struct RealLinuxImageVerificationTests {
             try verifyExt4Context(extCtx, expected: expected, label: "CExt2FS ext4.img")
         }
 
-        // 3. CCowFS XFS read verification on real Linux xfs.img
-        var xfsCtx: OpaquePointer?
-        #expect(xfsURL.path.withCString { cowfs_mount_path(COWFS_KIND_XFS, $0, 1, &xfsCtx) } == 0)
-        if let xfsCtx {
-            defer { cowfs_unmount(xfsCtx) }
-            #expect(sha256Hex(try readCowFSFile(xfsCtx, path: "/small.txt")) == expected["small.txt"])
-            #expect(sha256Hex(try readCowFSFile(xfsCtx, path: "/compressible.txt")) == expected["compressible.txt"])
-            #expect(sha256Hex(try readCowFSFile(xfsCtx, path: "/striped.bin")) == expected["striped.bin"])
-            #expect(sha256Hex(try readCowFSFile(xfsCtx, path: "/subdir/nested.txt")) == expected["subdir/nested.txt"])
+        // 3. CLegacyFS read-only verification on real Linux xfs.img
+        var lfsXfs: OpaquePointer?
+        #expect(xfsURL.path.withCString { legacyfs_open_path($0, LEGACYFS_KIND_XFS, &lfsXfs) } == 0)
+        if let lfsXfs {
+            defer { legacyfs_close(lfsXfs) }
+            #expect(sha256Hex(try readLegacyFSFile(lfsXfs, path: "/small.txt")) == expected["small.txt"])
+            #expect(sha256Hex(try readLegacyFSFile(lfsXfs, path: "/compressible.txt")) == expected["compressible.txt"])
+            #expect(sha256Hex(try readLegacyFSFile(lfsXfs, path: "/striped.bin")) == expected["striped.bin"])
+            #expect(sha256Hex(try readLegacyFSFile(lfsXfs, path: "/subdir/nested.txt")) == expected["subdir/nested.txt"])
         }
 
-        // 4. CCowFS Btrfs mount & tree lookup on real Linux btrfs-zstd.img
-        var btrfsCtx: OpaquePointer?
-        #expect(btrfsZstdURL.path.withCString { cowfs_mount_path(COWFS_KIND_BTRFS, $0, 1, &btrfsCtx) } == 0)
-        if let btrfsCtx {
-            defer { cowfs_unmount(btrfsCtx) }
-            var foundIno: UInt64 = 0
-            #expect("/subdir/nested.txt".withCString { cowfs_lookup_path(btrfsCtx, $0, &foundIno) } == 0)
-            #expect(foundIno > 0)
-        }
-
-        // 5. CLegacyFS verification on real Linux Btrfs Zstd + 3-disk RAID5 (healthy + degraded missing disk 2)
+        // 4. CLegacyFS verification on real Linux Btrfs Zstd + 3-disk RAID5 (healthy + degraded missing disk 2)
         var lfsZstd: OpaquePointer?
         #expect(btrfsZstdURL.path.withCString { legacyfs_open_path($0, LEGACYFS_KIND_BTRFS, &lfsZstd) } == 0)
         if let lfsZstd {

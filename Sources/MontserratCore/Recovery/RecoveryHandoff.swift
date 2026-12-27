@@ -62,7 +62,7 @@ public enum RecoveryHandoff {
             if let sb = probe.backupSuperblockBlock {
                 notes.append("Primary superblock damaged; valid backup superblock found at block \(sb).")
             }
-            if probe.fileSystem.isReadOnlySupported || probe.fileSystem.isCowFS || probe.fileSystem.isExt {
+            if probe.fileSystem.isReadOnlySupported || probe.fileSystem.isExt {
                 notes.append("Directory-level file listing is available via TestDisk-NG [P] List Files before raw carving.")
             }
         } else {

@@ -67,9 +67,6 @@ mkdir -p "$APP_MACOS" "$APP_RESOURCES/bin" "$APP_RESOURCES/engines/bin" "$APP_RE
 
 cp -p "$DIST/bin/MontserratApp" "$APP_MACOS/MontserratApp"
 cp -p "$DIST/bin/montserrat" "$APP_RESOURCES/bin/montserrat"
-if [ -f "$DIST/bin/montserratd" ]; then
-    cp -p "$DIST/bin/montserratd" "$APP_RESOURCES/bin/montserratd"
-fi
 cp -RP "$DIST/engines/"* "$APP_RESOURCES/engines/" 2>/dev/null || true
 cp -R "$DIST/conf/"* "$APP_RESOURCES/conf/" 2>/dev/null || true
 

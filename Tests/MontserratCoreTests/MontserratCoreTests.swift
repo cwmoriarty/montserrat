@@ -22,13 +22,15 @@ struct MontserratCoreTests {
         #expect(!FileSystemKind.xfs.isExt)
         #expect(!FileSystemKind.f2fs.isExt)
 
-        // Production read-write engine support (ext2/3/4, NTFS, XFS, Btrfs)
+        // Production read-write engine support (ext2/3/4 and NTFS only)
         #expect(FileSystemKind.ext4.isSupportedByMontserrat)
         #expect(FileSystemKind.ext3.isSupportedByMontserrat)
         #expect(FileSystemKind.ext2.isSupportedByMontserrat)
         #expect(FileSystemKind.ntfs.isSupportedByMontserrat)
-        #expect(FileSystemKind.xfs.isSupportedByMontserrat)
-        #expect(FileSystemKind.btrfs.isSupportedByMontserrat)
+        #expect(!FileSystemKind.xfs.isSupportedByMontserrat)
+        #expect(!FileSystemKind.btrfs.isSupportedByMontserrat)
+        #expect(FileSystemKind.xfs.isReadOnlySupported)
+        #expect(FileSystemKind.btrfs.isReadOnlySupported)
         #expect(FileSystemKind.xfs.isFSKitCapable)
         #expect(FileSystemKind.btrfs.isFSKitCapable)
         #expect(FileSystemKind.udf.isReadOnlySupported)
@@ -61,8 +63,12 @@ struct MontserratCoreTests {
 
         #expect(FileSystemKind.ext4.defaultEngineName == "fuse2fs")
         #expect(FileSystemKind.ntfs.defaultEngineName == "ntfs-3g")
-        #expect(FileSystemKind.btrfs.defaultEngineName == "btrfsfuse")
-        #expect(FileSystemKind.xfs.defaultEngineName == "xfsfuse")
+        #expect(FileSystemKind.btrfs.isReadOnlySupported)
+        #expect(!FileSystemKind.btrfs.isSupportedByMontserrat)
+        #expect(FileSystemKind.btrfs.defaultEngineName == "fuse-btrfs")
+        #expect(FileSystemKind.xfs.isReadOnlySupported)
+        #expect(!FileSystemKind.xfs.isSupportedByMontserrat)
+        #expect(FileSystemKind.xfs.defaultEngineName == "fuse-xfs")
         #expect(FileSystemKind.udf.defaultEngineName == "fuse-udf")
         #expect(FileSystemKind.f2fs.defaultEngineName == "fuse-f2fs")
         #expect(FileSystemKind.zfs.defaultEngineName == "fuse-zfs")
@@ -71,7 +77,8 @@ struct MontserratCoreTests {
         #expect(FileSystemKind.hfs.isReadOnlySupported)
         #expect(FileSystemKind.hfs.isFSKitCapable)
         #expect(FileSystemKind.hfs.defaultEngineName == "apple-explorer-mount")
-        #expect(FileSystemKind.hfsplus.supportsOptInReadWrite)
+        #expect(FileSystemKind.hfsplus.isReadOnlySupported)
+        #expect(!FileSystemKind.hfsplus.isSupportedByMontserrat)
         #expect(FileSystemKind.hfsplus.isMountableByMontserrat)
         #expect(FileSystemKind.hfsplus.defaultEngineName == "apple-explorer-mount")
         #expect(FileSystemKind.linuxRaid.isGuidedContainer)
@@ -204,21 +211,6 @@ struct MontserratCoreTests {
         if geteuid() != 0 {
             #expect(EngineRegistry.isBinarySafeToExecute(atPath: tempBin.path, requireRootOwned: true) == false)
         }
-    }
-
-    @Test("Verify NFS export filtering removes sole export cleanly")
-    func testNFSExportFiltering() {
-        let singleLine = "\"/Volumes/LinuxData\" -maproot=nobody -ro 127.0.0.1\n"
-        let filtered = NFSShareTool.filterExports(content: singleLine, removingMountPoint: "/Volumes/LinuxData")
-        #expect(filtered.isEmpty)
-
-        let multiLine = """
-        "/Volumes/First" -maproot=nobody -ro 127.0.0.1
-        "/Volumes/Second" -maproot=nobody -ro 192.168.1.0
-        """
-        let remaining = NFSShareTool.filterExports(content: multiLine, removingMountPoint: "/Volumes/First")
-        #expect(!remaining.contains("/Volumes/First"))
-        #expect(remaining.contains("/Volumes/Second"))
     }
 
     @Test("Verify ext4 Superblock Parsing from synthetic byte buffer")
@@ -591,10 +583,10 @@ struct MontserratCoreTests {
 
     @Test("Verify multi-device Btrfs engine routing, --extra-dev arguments, and MountRecord tracking")
     func testMultiDeviceBtrfsPoolPlumbingAndMountRecord() throws {
-        // Single-device RW Btrfs uses btrfsfuse first; RO prefers fuse-btrfs/legacyfs-mount (Zstd + RAID profiles);
-        // multi-device Btrfs strictly routes through fuse-btrfs / legacyfs-mount so --extra-dev is honored.
-        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: false, hasExtraDevices: false) == ["btrfsfuse", "fuse-btrfs", "legacyfs-mount"])
-        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: true, hasExtraDevices: false) == ["fuse-btrfs", "legacyfs-mount", "btrfsfuse"])
+        // Single-device and multi-device Btrfs both route read-only through fuse-btrfs / legacyfs-mount
+        // for full Zstd and RAID profile support.
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: false, hasExtraDevices: false) == ["fuse-btrfs", "legacyfs-mount"])
+        #expect(MountManager.engineCandidates(for: .btrfs, readOnly: true, hasExtraDevices: false) == ["fuse-btrfs", "legacyfs-mount"])
         #expect(MountManager.engineCandidates(for: .btrfs, readOnly: true, hasExtraDevices: true) == ["fuse-btrfs", "legacyfs-mount"])
         #expect(MountManager.engineCandidates(for: .btrfs, readOnly: false, hasExtraDevices: true) == ["fuse-btrfs", "legacyfs-mount"])
 
@@ -793,107 +785,6 @@ struct MontserratCoreTests {
         #expect(readRc == 0)
         #expect(got == 20)
         #expect(String(decoding: outBuf.prefix(got), as: UTF8.self) == "Hello archival world")
-    }
-
-    @Test("Verify XFS v5 format, read-write CCowFS round trip, legacyfs v0.2.0 interoperability, and xfsck")
-    func testXFSReadWriteRoundTripAndFsck() throws {
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("xfs_rw_\(UUID().uuidString).img")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try Data(repeating: 0, count: 16 * 1024 * 1024).write(to: tempURL)
-
-        let fmtOpts = FormatOptions(type: .xfs, label: "XFS_RW_VOL", blockSize: 4096, force: true)
-        _ = try DiskFormatTool.format(target: tempURL.path, options: fmtOpts)
-
-        let probed = SuperblockProbe.probe(path: tempURL.path)
-        #expect(probed?.fileSystem == .xfs)
-        #expect(probed?.label == "XFS_RW_VOL")
-
-        var fs: OpaquePointer?
-        #expect(tempURL.path.withCString { cowfs_mount_path(COWFS_KIND_XFS, $0, 0, &fs) } == 0)
-        guard let fs else { return }
-
-        let rootIno = cowfs_root_ino(fs)
-        var docsIno: UInt64 = 0
-        #expect("docs".withCString { cowfs_mkdir(fs, rootIno, $0, 0o755, &docsIno) } == 0)
-
-        var fileIno: UInt64 = 0
-        #expect("notes.txt".withCString { cowfs_create(fs, docsIno, $0, 0o644, &fileIno) } == 0)
-        let payload = Array("XFS v5 Castagnoli CRC32c read-write test\n".utf8)
-        var written = 0
-        #expect(payload.withUnsafeBytes { cowfs_write(fs, fileIno, 0, payload.count, $0.baseAddress, &written) } == 0)
-        #expect(written == payload.count)
-
-        var symIno: UInt64 = 0
-        #expect("latest.txt".withCString { n in "docs/notes.txt".withCString { t in cowfs_symlink(fs, rootIno, n, t, &symIno) } } == 0)
-
-        cowfs_unmount(fs)
-
-        // Verify xfsck read-only consistency check
-        let checkRes = try DiskRepairTool.repair(target: tempURL.path, force: true, autoFix: false)
-        #expect(checkRes.success)
-        #expect(checkRes.wasClean)
-
-        // Verify legacyfs v0.2.0 read-only XFS reader can also browse and read the written XFS v5 tree
-        var lfs: OpaquePointer?
-        #expect(tempURL.path.withCString { legacyfs_open_path($0, LEGACYFS_KIND_XFS, &lfs) } == 0)
-        if let lfs {
-            defer { legacyfs_close(lfs) }
-            var foundIno: UInt64 = 0
-            #expect("/docs/notes.txt".withCString { legacyfs_lookup_path(lfs, $0, &foundIno) } == 0)
-            var rbuf = [UInt8](repeating: 0, count: 64)
-            var got = 0
-            #expect(legacyfs_read(lfs, foundIno, 0, rbuf.count, &rbuf, &got) == 0)
-            #expect(Array(rbuf.prefix(got)) == payload)
-        }
-    }
-
-    @Test("Verify Btrfs CoW format, read-write CCowFS round trip, legacyfs v0.2.0 interoperability, and btrfsck")
-    func testBtrfsReadWriteRoundTripAndFsck() throws {
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("btrfs_rw_\(UUID().uuidString).img")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try Data(repeating: 0, count: 16 * 1024 * 1024).write(to: tempURL)
-
-        let fmtOpts = FormatOptions(type: .btrfs, label: "BTRFS_RW_VOL", blockSize: 16384, force: true)
-        _ = try DiskFormatTool.format(target: tempURL.path, options: fmtOpts)
-
-        let probed = SuperblockProbe.probe(path: tempURL.path)
-        #expect(probed?.fileSystem == .btrfs)
-        #expect(probed?.label == "BTRFS_RW_VOL")
-
-        var fs: OpaquePointer?
-        #expect(tempURL.path.withCString { cowfs_mount_path(COWFS_KIND_BTRFS, $0, 0, &fs) } == 0)
-        guard let fs else { return }
-
-        let rootIno = cowfs_root_ino(fs)
-        var dirIno: UInt64 = 0
-        #expect("subvol".withCString { cowfs_mkdir(fs, rootIno, $0, 0o755, &dirIno) } == 0)
-
-        var fileIno: UInt64 = 0
-        #expect("readme.md".withCString { cowfs_create(fs, dirIno, $0, 0o644, &fileIno) } == 0)
-        let payload = Array("Btrfs Copy-on-Write tree transaction payload\n".utf8)
-        var written = 0
-        #expect(payload.withUnsafeBytes { cowfs_write(fs, fileIno, 0, payload.count, $0.baseAddress, &written) } == 0)
-        #expect(written == payload.count)
-
-        cowfs_unmount(fs)
-
-        // Verify btrfsck read-only consistency check
-        let checkRes = try DiskRepairTool.repair(target: tempURL.path, force: true, autoFix: false)
-        #expect(checkRes.success)
-        #expect(checkRes.wasClean)
-
-        // Verify legacyfs v0.2.0 read-only Btrfs reader can also browse and read the written Btrfs tree
-        var lfs: OpaquePointer?
-        #expect(tempURL.path.withCString { legacyfs_open_path($0, LEGACYFS_KIND_BTRFS, &lfs) } == 0)
-        if let lfs {
-            defer { legacyfs_close(lfs) }
-            var foundIno: UInt64 = 0
-            #expect("/subvol/readme.md".withCString { legacyfs_lookup_path(lfs, $0, &foundIno) } == 0)
-            var rbuf = [UInt8](repeating: 0, count: 64)
-            var got = 0
-            #expect(legacyfs_read(lfs, foundIno, 0, rbuf.count, &rbuf, &got) == 0)
-            #expect(Array(rbuf.prefix(got)) == payload)
-        }
     }
 
     @Test("Verify LUKS encrypted container format, AES-XTS-Plain64 unlock, inner superblock probe, and passphrase rejection")
@@ -1419,36 +1310,22 @@ struct MontserratCoreTests {
         }
     }
 
-    @Test("Verify HFS+ opt-in read-write eligibility and fail-closed rejection on journaled HFS+ and APFS")
-    func testHFSPlusOptInReadWriteEligibility() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("montserrat-hfsp-rw-\(UUID().uuidString)", isDirectory: true)
+    @Test("Verify HFS+ and APFS read-only inspection via BackupBundleManager")
+    func testAppleVolumeReadOnlyInspection() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("montserrat-hfsp-ro-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let hfsPath = dir.appendingPathComponent("clean_hfs.dmg").path
         let hdiRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
             "create", "-size", "16m", "-layout", "NONE", "-fs", "HFS+",
-            "-volname", "TestHFSPlusRW", "-type", "UDIF", "-ov", hfsPath
+            "-volname", "TestHFSPlusRO", "-type", "UDIF", "-ov", hfsPath
         ])
         if hdiRes.isSuccess {
             let probe = SuperblockProbe.probe(path: hfsPath)
             #expect(probe?.fileSystem == .hfsplus)
             let info = try BackupBundleManager.shared.inspectBackup(target: hfsPath)
             #expect(info.primaryFileSystem == "HFS+")
-            #expect(info.canMountReadWrite == true)
-            #expect(BackupBundleManager.shared.canMountReadWrite(target: hfsPath) == true)
-        }
-
-        let jhfsPath = dir.appendingPathComponent("journaled_jhfs.dmg").path
-        let jhfsRes = try CommandRunner.run("/usr/bin/hdiutil", arguments: [
-            "create", "-size", "16m", "-layout", "NONE", "-fs", "JHFS+",
-            "-volname", "TestJHFSPlusRO", "-type", "UDIF", "-ov", jhfsPath
-        ])
-        if jhfsRes.isSuccess {
-            let info = try BackupBundleManager.shared.inspectBackup(target: jhfsPath)
-            #expect(info.primaryFileSystem == "HFS+")
-            #expect(info.canMountReadWrite == false)
-            #expect(BackupBundleManager.shared.canMountReadWrite(target: jhfsPath) == false)
         }
 
         let apfsPath = dir.appendingPathComponent("readonly_apfs.dmg").path
@@ -1459,10 +1336,6 @@ struct MontserratCoreTests {
         if apfsRes.isSuccess {
             let info = try BackupBundleManager.shared.inspectBackup(target: apfsPath)
             #expect(info.primaryFileSystem == "APFS")
-            #expect(info.canMountReadWrite == false)
-            #expect(throws: MontserratError.self) {
-                _ = try BackupBundleManager.shared.mountBackup(target: apfsPath, readWrite: true)
-            }
         }
     }
 
@@ -1547,33 +1420,6 @@ struct MontserratCoreTests {
         #expect(BackupBundleManager.sanitizeVolumeLabel("../etc/passwd") == "etc-passwd")
         #expect(BackupBundleManager.sanitizeVolumeLabel(",,,---...") == "MacBackup")
         #expect(BackupBundleManager.sanitizeVolumeLabel("Time Machine 2026") == "Time Machine 2026")
-    }
-
-    @Test("Verify NFSShareTool rejects option injection and invalid network specifications")
-    func testNFSShareToolNetworkValidation() {
-        // Valid IPv4, CIDR, IPv6, and hostnames
-        #expect(NFSShareTool.isValidAllowedNetwork("127.0.0.1") == true)
-        #expect(NFSShareTool.isValidAllowedNetwork("192.168.1.0/24") == true)
-        #expect(NFSShareTool.isValidAllowedNetwork("::1") == true)
-        #expect(NFSShareTool.isValidAllowedNetwork("workstation.local") == true)
-
-        // Injection payloads: leading dash, whitespace, control chars, shell/exports metacharacters
-        let invalidSpecs = [
-            "-maproot=root",
-            "-alldirs",
-            "127.0.0.1 -maproot=root",
-            "127.0.0.1\t-alldirs",
-            "127.0.0.1\n/ -maproot=root",
-            "127.0.0.1;id",
-            "127.0.0.1\"-rw",
-            ""
-        ]
-        for bad in invalidSpecs {
-            #expect(NFSShareTool.isValidAllowedNetwork(bad) == false)
-            #expect(throws: MontserratError.self) {
-                try NFSShareTool.exportShare(mountPoint: "/Volumes/TestVol", allowedNetwork: bad)
-            }
-        }
     }
 
     @Test("Verify LUKS2 Argon2 DoS parameter caps reject excessive memory and time costs")

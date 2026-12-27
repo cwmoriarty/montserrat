@@ -1,5 +1,4 @@
 import Foundation
-import CCowFS
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -47,7 +46,7 @@ public enum DiskFormatTool {
     }
 
     /// Resolves mke2fs.conf using safe precedence: app bundle / executable-relative first,
-    /// privileged support dir next, system/Homebrew paths after, and CWD only when non-root.
+    /// system/Homebrew paths next, and CWD only when non-root.
     internal static func resolveMke2fsConfigPath(isRoot: Bool = PrivilegeManager.isRoot) -> String? {
         var confCandidates: [String] = []
         if let resDir = Bundle.main.resourceURL?.path {
@@ -63,7 +62,6 @@ public enum DiskFormatTool {
             }
         }
         confCandidates.append(contentsOf: [
-            "\(EngineRegistry.privilegedSupportDir)/conf/mke2fs.conf",
             "/Applications/Montserrat.app/Contents/Resources/conf/mke2fs.conf",
             "/opt/homebrew/opt/montserrat/conf/mke2fs.conf",
             "/opt/homebrew/share/montserrat/conf/mke2fs.conf",
@@ -88,7 +86,7 @@ public enum DiskFormatTool {
         }
     }
 
-    /// Formats a target partition or disk image with specified filesystem options.
+    /// Formats a target partition or disk image with specified filesystem options (ext2, ext3, ext4, or NTFS).
     /// Refuses to format internal/protected disks or currently mounted volumes.
     public static func format(target: String, options: FormatOptions) throws -> CommandResult {
         let normalizedTarget = DiskProbe.normalizeTargetPath(target)
@@ -119,12 +117,8 @@ public enum DiskFormatTool {
             return try formatExt(target: safeTarget, options: safeOptions)
         case .ntfs:
             return try formatNtfs(target: safeTarget, options: safeOptions)
-        case .xfs:
-            return try formatCowFS(target: safeTarget, kind: COWFS_KIND_XFS, binaryName: "mkxfs", defaultUnit: 4096, options: safeOptions)
-        case .btrfs:
-            return try formatCowFS(target: safeTarget, kind: COWFS_KIND_BTRFS, binaryName: "mkbtrfs", defaultUnit: 16384, options: safeOptions)
         default:
-            throw MontserratError.unsupportedFileSystem("Formatting as \(safeOptions.type.displayName) is not supported.")
+            throw MontserratError.unsupportedFileSystem("Formatting as \(safeOptions.type.displayName) is not supported (supported: ext4, ext3, ext2, ntfs).")
         }
     }
 
@@ -233,46 +227,5 @@ public enum DiskFormatTool {
             throw MontserratError.commandFailed("mkntfs", exitCode: result.exitCode, output: combinedDiagnostics(result))
         }
         return result
-    }
-
-    private static func formatCowFS(
-        target: String,
-        kind: cowfs_kind_t,
-        binaryName: String,
-        defaultUnit: Int,
-        options: FormatOptions
-    ) throws -> CommandResult {
-        wipeLeadingSignatures(at: target)
-        let unitSize: Int
-        if kind == COWFS_KIND_BTRFS {
-            let candidate = options.blockSize ?? defaultUnit
-            unitSize = candidate >= 4096 ? max(candidate, 16384) : defaultUnit
-        } else {
-            unitSize = options.blockSize ?? defaultUnit
-        }
-
-        if let bin = EngineRegistry.findBinary(binaryName) {
-            var args: [String] = []
-            if options.force {
-                args.append("-f")
-            }
-            args.append(contentsOf: ["-L", options.label, "-b", "\(unitSize)", target])
-            let result = try CommandRunner.run(bin, arguments: args)
-            guard result.isSuccess else {
-                throw MontserratError.commandFailed(binaryName, exitCode: result.exitCode, output: combinedDiagnostics(result))
-            }
-            return result
-        }
-
-        let rc = target.withCString { cTarget in
-            options.label.withCString { cLabel in
-                cowfs_mkfs(kind, cTarget, cLabel, UInt32(unitSize))
-            }
-        }
-        guard rc == 0 else {
-            let msg = String(cString: strerror(-rc))
-            throw MontserratError.commandFailed(binaryName, exitCode: 1, output: msg)
-        }
-        return CommandResult(exitCode: 0, stdout: "Formatted \(target) as \(options.type.displayName)", stderr: "")
     }
 }

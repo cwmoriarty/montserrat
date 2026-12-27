@@ -39,10 +39,6 @@ let package = Package(
             targets: ["montserrat"]
         ),
         .executable(
-            name: "montserratd",
-            targets: ["montserratd"]
-        ),
-        .executable(
             name: "MontserratApp",
             targets: ["MontserratApp"]
         ),
@@ -106,10 +102,7 @@ let package = Package(
             name: "CCowFS",
             dependencies: [],
             path: "Sources/CCowFS",
-            publicHeadersPath: "include",
-            linkerSettings: [
-                .linkedLibrary("z")
-            ]
+            publicHeadersPath: "include"
         ),
         .target(
             name: "MontserratCore",
@@ -122,7 +115,7 @@ let package = Package(
         ),
         .target(
             name: "MontserratFSKit",
-            dependencies: ["MontserratCore", "CExt2FS", "CLegacyFS", "CAppleExplorer", "CCowFS"],
+            dependencies: ["MontserratCore", "CExt2FS", "CLegacyFS", "CAppleExplorer"],
             path: "Sources/MontserratFSKit",
             exclude: ["Resources/Info.plist", "MontserratFSKit.entitlements"]
         ),
@@ -132,15 +125,13 @@ let package = Package(
             path: "Sources/montserrat"
         ),
         .executableTarget(
-            name: "montserratd",
-            dependencies: ["MontserratCore"],
-            path: "Sources/montserratd"
-        ),
-        .executableTarget(
             name: "MontserratApp",
             dependencies: ["MontserratCore"],
             path: "Sources/MontserratApp",
-            exclude: ["Montserrat.entitlements"]
+            exclude: ["Montserrat.entitlements"],
+            linkerSettings: [
+                .linkedFramework("ServiceManagement")
+            ]
         ),
         .executableTarget(
             name: "MontserratFSKitExtension",

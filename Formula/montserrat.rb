@@ -1,5 +1,5 @@
 class Montserrat < Formula
-  desc "Native read/write ext4, XFS, Btrfs, and NTFS tool for modern macOS"
+  desc "Native read/write ext2/3/4 and NTFS tool (plus read-only Linux/Apple filesystems) for macOS"
   homepage "https://monsterrat.app"
   url "https://github.com/cwmoriarty/montserrat/releases/download/v1.7.2/montserrat-universal-v1.7.2.tar.gz"
   sha256 "a4ba6ff34c02b479f15e71e5c7fe7fe40948c126c80feae57e9516ce92a85399"
@@ -22,7 +22,6 @@ class Montserrat < Formula
     end
 
     bin.install src_root/"bin/montserrat"
-    bin.install src_root/"bin/montserratd" if (src_root/"bin/montserratd").exist?
     (prefix/"engines").install Dir[src_root/"engines/*"]
     (prefix/"conf").install Dir[src_root/"conf/*"]
     (prefix/"FSKit").install Dir[src_root/"FSKit/*"]

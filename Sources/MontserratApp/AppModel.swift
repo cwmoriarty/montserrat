@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 import MontserratCore
 #if canImport(Darwin)
 import Darwin
@@ -11,13 +12,12 @@ public final class AppModel: ObservableObject {
     @Published public var activeMounts: [MountRecord] = []
     @Published public var autoMountEnabled: Bool = false
     @Published public var useFakeroot: Bool = false
-    @Published public var daemonLoaded: Bool = false
-    @Published public var daemonOutdated: Bool = false
+    @Published public var launchAtLoginEnabled: Bool = false
+    @Published public var hasLegacyDaemon: Bool = false
     @Published public var availableUpdate: ReleaseUpdate? = nil
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
-    @Published public var writableHFSPlusTargets: Set<String> = []
     @Published public var selectedDiskForRepair: String? = nil
     @Published public var statusMessage: String = "Ready"
     @Published public var lastError: String? = nil
@@ -62,8 +62,22 @@ public final class AppModel: ObservableObject {
         lastError = nil
     }
 
-    public func canMountHFSPlusReadWrite(target: String) -> Bool {
-        writableHFSPlusTargets.contains(target)
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        lastError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+            statusMessage = launchAtLoginEnabled ? "Launch at login enabled" : "Launch at login disabled"
+            log(statusMessage)
+        } catch {
+            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+            lastError = "Could not update Login Item: \(error.localizedDescription)"
+            log(lastError!)
+        }
     }
 
     public func refresh(onComplete: (@MainActor () -> Void)? = nil) {
@@ -79,33 +93,20 @@ public final class AppModel: ObservableObject {
             let disks = DiskProbe.listDisks(includeInternal: false)
             let activeMounts = mountManager.activeMounts()
             let containerSessions = ContainerManager.shared.activeSessions()
-            let daemonLoaded = PrivilegeManager.isDaemonLoaded()
-            let daemonOutdated = daemonLoaded ? PrivilegeManager.isDaemonOutdated() : false
+            let hasLegacyDaemon = PrivilegeManager.hasLegacyDaemonInstalled()
+            let loginEnabled = (SMAppService.mainApp.status == .enabled)
             let testDiskNGPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
             let photoRecNGPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
-
-            var writableHFSPlus = Set<String>()
-            for disk in disks {
-                for vol in disk.volumes where vol.fileSystem.kind == .hfsplus && !vol.isMounted {
-                    let target = "/dev/\(vol.bsdName)"
-                    if BackupBundleManager.shared.canMountReadWrite(target: target) {
-                        writableHFSPlus.insert(target)
-                    }
-                }
-            }
-
-            let writableHFSPlusSnapshot = writableHFSPlus
 
             await MainActor.run { [weak self] in
                 guard let self = self, self.refreshGeneration == generation else { return }
                 self.disks = disks
                 self.activeMounts = activeMounts
                 self.containerSessions = containerSessions
-                self.daemonLoaded = daemonLoaded
-                self.daemonOutdated = daemonOutdated
+                self.launchAtLoginEnabled = loginEnabled
+                self.hasLegacyDaemon = hasLegacyDaemon
                 self.testDiskNGPath = testDiskNGPath
                 self.photoRecNGPath = photoRecNGPath
-                self.writableHFSPlusTargets = writableHFSPlusSnapshot
                 self.isRefreshing = false
                 let completions = self.pendingRefreshCompletions
                 self.pendingRefreshCompletions.removeAll()
@@ -134,7 +135,7 @@ public final class AppModel: ObservableObject {
                     self.pendingAppearedBSDNames.removeAll()
                     self.refresh { [weak self] in
                         guard let self = self else { return }
-                        if self.autoMountEnabled, !self.daemonLoaded {
+                        if self.autoMountEnabled {
                             for name in appeared {
                                 self.autoMountNewDevice(bsdName: name)
                             }
@@ -153,7 +154,6 @@ public final class AppModel: ObservableObject {
         for disk in targetDisks {
             for vol in disk.volumes where vol.fileSystem.kind.isMountableByMontserrat && !vol.isMounted {
                 let needsRO = vol.fileSystem.kind.isReadOnlySupported ||
-                              vol.fileSystem.kind.supportsOptInReadWrite ||
                               vol.fileSystem.state == .needsRecovery ||
                               vol.fileSystem.state == .needsCheck ||
                               vol.fileSystem.state == .backupSuperblockRecoverable
@@ -178,11 +178,6 @@ public final class AppModel: ObservableObject {
     private nonisolated static func resolvePrivilegedCLIPath() throws -> String {
         if let cliPath = EngineRegistry.findBinary("montserrat", requireRootOwned: false, requireElevatedSafe: true) {
             return cliPath
-        }
-        let stagedCLI = PrivilegeManager.installedCLIPath
-        if FileManager.default.isExecutableFile(atPath: stagedCLI),
-           EngineRegistry.isBinarySafeToExecute(atPath: stagedCLI, requireRootOwned: true) {
-            return stagedCLI
         }
         throw MontserratError.engineNotFound("montserrat (trusted install path required for administrator elevation)")
     }
@@ -268,10 +263,10 @@ public final class AppModel: ObservableObject {
         return res
     }
 
-    public func mount(target: String, readOnly: Bool = false, enableHFSPlusReadWrite: Bool = false) {
+    public func mount(target: String, readOnly: Bool = false) {
         let fakeroot = useFakeroot
         lastError = nil
-        log("Mounting \(target) (RO: \(readOnly), HFS+ RW: \(enableHFSPlusReadWrite), fakeroot: \(fakeroot))...")
+        log("Mounting \(target) (RO: \(readOnly), fakeroot: \(fakeroot))...")
         statusMessage = "Mounting \(target)..."
         Task.detached {
             do {
@@ -279,8 +274,6 @@ public final class AppModel: ObservableObject {
                     var args = ["mount", target]
                     if readOnly {
                         args.append("--read-only")
-                    } else if enableHFSPlusReadWrite {
-                        args.append("--rw")
                     }
                     if fakeroot { args.append("--fakeroot") }
                     let res = try Self.runPrivilegedCLI(arguments: args)
@@ -299,8 +292,7 @@ public final class AppModel: ObservableObject {
                 let req = MountRequest(
                     target: target,
                     readOnly: readOnly,
-                    fakeroot: fakeroot,
-                    enableHFSPlusReadWrite: enableHFSPlusReadWrite
+                    fakeroot: fakeroot
                 )
                 let rec = try MountManager.shared.mount(req)
                 await MainActor.run {
@@ -586,7 +578,7 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func unlockLUKS(target: String, passphrase: String, readOnly: Bool = false) {
+    public func unlockLUKS(target: String, passphrase: String, readOnly: Bool = true) {
         lastError = nil
         log("Unlocking LUKS container \(target)...")
         statusMessage = "Unlocking LUKS..."
@@ -627,7 +619,7 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func activateLVM2(target: String, readOnly: Bool = false) {
+    public func activateLVM2(target: String, readOnly: Bool = true) {
         lastError = nil
         log("Activating LVM2 volume group on \(target)...")
         statusMessage = "Activating LVM2..."
@@ -831,54 +823,22 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func updateDaemon() {
+    public func removeLegacyDaemon() {
         lastError = nil
-        statusMessage = "Updating daemon..."
+        statusMessage = "Removing legacy daemon..."
         Task.detached {
             do {
-                guard let daemonPath = EngineRegistry.findBinary("montserratd", requireRootOwned: false) else {
-                    throw MontserratError.engineNotFound("montserratd")
-                }
-                try PrivilegeManager.installDaemon(daemonExecutablePath: daemonPath)
+                try PrivilegeManager.removeLegacyDaemon()
                 await MainActor.run {
-                    self.log("Updated background daemon to v\(self.appVersion)")
-                    self.statusMessage = "Daemon updated"
+                    self.log("Removed legacy v1.x montserratd daemon")
+                    self.statusMessage = "Legacy daemon removed"
                     self.refresh()
                 }
             } catch {
                 await MainActor.run {
-                    self.log("Daemon update error: \(error.localizedDescription)")
+                    self.log("Legacy daemon removal error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
-                    self.statusMessage = "Daemon update failed"
-                }
-            }
-        }
-    }
-
-    public func toggleDaemonInstall() {
-        let shouldUninstall = daemonLoaded
-        lastError = nil
-        statusMessage = shouldUninstall ? "Uninstalling daemon..." : "Installing daemon..."
-        Task.detached {
-            do {
-                if shouldUninstall {
-                    try PrivilegeManager.uninstallDaemon()
-                } else {
-                    guard let daemonPath = EngineRegistry.findBinary("montserratd", requireRootOwned: false) else {
-                        throw MontserratError.engineNotFound("montserratd")
-                    }
-                    try PrivilegeManager.installDaemon(daemonExecutablePath: daemonPath)
-                }
-                await MainActor.run {
-                    self.log(shouldUninstall ? "Uninstalled background daemon" : "Installed and started background daemon")
-                    self.statusMessage = shouldUninstall ? "Daemon uninstalled" : "Daemon running"
-                    self.refresh()
-                }
-            } catch {
-                await MainActor.run {
-                    self.log("Daemon update error: \(error.localizedDescription)")
-                    self.lastError = error.localizedDescription
-                    self.statusMessage = "Daemon update failed"
+                    self.statusMessage = "Removal failed"
                 }
             }
         }

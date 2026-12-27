@@ -45,14 +45,8 @@ struct MontserratCLI {
                 try handleBackupBundle(args: subArgs)
             case "recover":
                 try handleRecover(args: subArgs)
-            case "daemon":
-                try handleDaemon(args: subArgs)
-            case "share-nfs":
-                try handleShareNFS(args: subArgs)
-            case "unshare-nfs":
-                try handleUnshareNFS(args: subArgs)
-            case "list-nfs":
-                handleListNFS()
+            case "cleanup-daemon":
+                try handleCleanupLegacyDaemon()
             case "engines":
                 handleEngines()
             case "install-fuse-t":
@@ -81,22 +75,19 @@ struct MontserratCLI {
         Commands:
           list [--all] [--json]            List external disks and partitions (--all: include internal)
           probe <disk|file> [--json]       Inspect superblock across 40+ filesystems and containers
-          mount <disk|file> [options]      Mount ext2/3/4, NTFS, XFS, or Btrfs RW, or archival formats RO
+          mount <disk|file> [options]      Mount ext2/3/4 or NTFS RW, or XFS/Btrfs/ZFS/HFS+/archival RO
           unmount <disk|mountpoint>        Unmount cleanly and flush cache buffers
           eject <disk>                     Unmount all partitions and eject the disk safely
           status [--json]                  Show volumes currently mounted by Montserrat
-          check <disk|file> [--force]      Read-only filesystem consistency check
-          repair <disk|file> [--force]     Repair filesystem errors (ext2/3/4, NTFS, XFS, Btrfs)
-          format <disk|file> [options]     Format partition (ext4, ext3, ext2, ntfs, xfs, btrfs)
+          check <disk|file> [--force]      Read-only filesystem consistency check (ext2/3/4, NTFS)
+          repair <disk|file> [--force]     Repair filesystem errors (ext2/3/4, NTFS)
+          format <disk|file> [options]     Format partition (ext4, ext3, ext2, ntfs)
           luks <info|unlock|lock|status>   Inspect and unlock LUKS1/LUKS2 (PBKDF2 and Argon2id) volumes
           lvm <scan|activate|deactivate>   Inspect and assemble single- or multi-disk LVM2 volume groups
           raid <scan|assemble|stop>        Inspect and assemble Linux mdadm RAID-0/1/5 arrays
           sparsebundle <info|mount|extract|unmount> Mount or extract .sparsebundle, Backups.backupdb, or APFS snapshots
           recover <disk|file> [options]    Generate diagnostics and launch TestDisk-NG / PhotoRec-NG
-          share-nfs <mountpoint> [options] Export mounted volume over NFS via nfsd
-          unshare-nfs <mountpoint>         Remove volume from NFS exports
-          list-nfs                         List configured NFS exports
-          daemon [start|install|uninstall|status] Manage auto-mount background daemon
+          cleanup-daemon                   Remove any legacy v1.x montserratd LaunchDaemon
           engines                          Check status and paths of filesystem engines
           install-fuse-t                   Install bundled FUSE-T runtime package
 
@@ -108,12 +99,11 @@ struct MontserratCLI {
           --allow-unclean                  Mount even if journal replay or fsck is needed
           --allow-other                    Allow other local macOS user accounts to access the mount
           --fakeroot                       Enable ext4 fakeroot ownership mapping
-          --rw                             Opt in to journal-safe read-write on clean HFS+ volumes
           --extra-dev <disk|file>          Additional member device for multi-device OpenZFS or Btrfs pools (repeatable)
           --timeout <seconds>              Mount timeout in seconds (default: 30)
 
         Format Options:
-          --type <ext4|ext3|ext2|ntfs|xfs|btrfs> Filesystem type (default: ext4)
+          --type <ext4|ext3|ext2|ntfs>     Filesystem type (default: ext4)
           --label <Name>                   Volume label (default: Montserrat)
           --block-size <1024|2048|4096>    Block size in bytes (default: 4096)
           --flash                          Align ext4 stride (4MB) for SD cards and USB flash media
@@ -127,7 +117,7 @@ struct MontserratCLI {
           montserrat check /dev/disk4s1
           montserrat repair /dev/disk4s1
           montserrat format /dev/disk4s1 --type ext4 --label "LinuxBackup" --yes
-          montserrat daemon status
+          montserrat engines
         """)
     }
 
@@ -309,7 +299,6 @@ struct MontserratCLI {
         let autoRepair = args.contains("--auto-repair")
         let allowOther = args.contains("--allow-other")
         let fakeroot = args.contains("--fakeroot")
-        let hfsPlusRW = args.contains("--rw")
 
         var customMountURL: URL? = nil
         if let atVal = optionValue(for: "--at", in: args) {
@@ -338,7 +327,6 @@ struct MontserratCLI {
             autoRepair: autoRepair,
             allowOther: allowOther,
             fakeroot: fakeroot,
-            enableHFSPlusReadWrite: hfsPlusRW,
             timeout: timeout
         )
 
@@ -349,9 +337,7 @@ struct MontserratCLI {
         print("  Engine:      \(record.engine)")
         print("  Mode:        \(record.readOnly ? "Read-Only" : "Read-Write")")
         if record.fileSystem.isReadOnlySupported {
-            print("  Notice:      \(record.fileSystem.displayName) is mounted in read-only archival mode.")
-        } else if !extraDevices.isEmpty && record.fileSystem == .btrfs {
-            print("  Notice:      Multi-device Btrfs pools are mounted read-only via \(record.engine).")
+            print("  Notice:      \(record.fileSystem.displayName) is mounted in read-only mode.")
         } else if !readOnly && record.readOnly {
             print("  Notice:      Volume was mounted read-only because the filesystem requires check/repair.")
             print("               Run 'montserrat repair \(target)' to repair, or pass '--auto-repair'.")
@@ -449,7 +435,7 @@ struct MontserratCLI {
 
     static func handleFormat(args: [String]) throws {
         guard let rawTarget = extractPositionals(from: args, valueFlags: ["--type", "--label", "--block-size"]).first else {
-            print("Usage: montserrat format <disk|file> [--type ext4|ext3|ext2|ntfs|xfs|btrfs] [--label <Name>] [--block-size <size>] [--flash] [--force] [--yes]")
+            print("Usage: montserrat format <disk|file> [--type ext4|ext3|ext2|ntfs] [--label <Name>] [--block-size <size>] [--flash] [--force] [--yes]")
             exit(1)
         }
         let target = DiskProbe.normalizeTargetPath(rawTarget)
@@ -460,11 +446,9 @@ struct MontserratCLI {
             if tStr == "ext2" { type = .ext2 }
             else if tStr == "ext3" { type = .ext3 }
             else if tStr == "ntfs" { type = .ntfs }
-            else if tStr == "xfs" { type = .xfs }
-            else if tStr == "btrfs" { type = .btrfs }
             else if tStr == "ext4" { type = .ext4 }
             else {
-                throw MontserratError.unsupportedFileSystem("Formatting as '\(tStr)' is not supported.")
+                throw MontserratError.unsupportedFileSystem("Formatting as '\(tStr)' is not supported (supported: ext4, ext3, ext2, ntfs).")
             }
         }
 
@@ -516,91 +500,13 @@ struct MontserratCLI {
         }
     }
 
-    static func handleShareNFS(args: [String]) throws {
-        guard let mountPoint = extractPositionals(from: args, valueFlags: ["--network"]).first else {
-            print("Usage: montserrat share-nfs <mountpoint> [--network <client_or_subnet>] [--alldirs] [--rw]")
-            exit(1)
-        }
-        let network = optionValue(for: "--network", in: args) ?? "127.0.0.1"
-        let allDirs = args.contains("--alldirs")
-        let readOnly = !args.contains("--rw")
-        print("Exporting \(mountPoint) via macOS nfsd [Network: \(network), Mode: \(readOnly ? "RO" : "RW")]...")
-        try NFSShareTool.exportShare(mountPoint: mountPoint, allowedNetwork: network, allDirs: allDirs, readOnly: readOnly)
-        print("Successfully exported \(mountPoint) over NFS.")
-    }
-
-    static func handleUnshareNFS(args: [String]) throws {
-        guard let mountPoint = extractPositionals(from: args).first else {
-            print("Usage: montserrat unshare-nfs <mountpoint>")
-            exit(1)
-        }
-        print("Removing \(mountPoint) from NFS exports...")
-        try NFSShareTool.unexportShare(mountPoint: mountPoint)
-        print("Successfully unexported \(mountPoint).")
-    }
-
-    static func handleListNFS() {
-        let exports = NFSShareTool.listExports()
-        if exports.isEmpty {
-            print("No active NFS exports configured in /etc/exports.")
+    static func handleCleanupLegacyDaemon() throws {
+        guard PrivilegeManager.hasLegacyDaemonInstalled() else {
+            print("No legacy montserratd LaunchDaemon is installed.")
             return
         }
-        print("Configured NFS Exports:")
-        for line in exports {
-            print("  \(line)")
-        }
-    }
-
-    static func handleDaemon(args: [String]) throws {
-        let action = args.first ?? "status"
-        switch action {
-        case "start":
-            if PrivilegeManager.isDaemonLoaded() {
-                print("montserratd is already loaded via launchd.")
-                return
-            }
-            print("Starting montserratd auto-mount daemon in background...")
-            if let daemonPath = EngineRegistry.findBinary("montserratd") {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: daemonPath)
-                proc.arguments = []
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                try proc.run()
-                print("Started montserratd (pid: \(proc.processIdentifier)).")
-            } else {
-                if PrivilegeManager.isRoot {
-                    fputs("Error: Refusing to run montserratd from a non-root-owned path.\n", stderr)
-                } else {
-                    print("montserratd binary not found. Build it with ./scripts/build.sh")
-                }
-                exit(1)
-            }
-        case "install":
-            if let daemonPath = EngineRegistry.findBinary("montserratd") {
-                try PrivilegeManager.installDaemon(daemonExecutablePath: daemonPath)
-                print("Installed and loaded com.cwmoriarty.montserratd in \(EngineRegistry.privilegedSupportDir)")
-            } else {
-                if PrivilegeManager.isRoot {
-                    fputs("Error: Refusing to install montserratd from an untrusted or world-writable path.\n", stderr)
-                    fputs("Install Montserrat via Homebrew, DMG (/Applications/Montserrat.app), or .pkg before running 'sudo montserrat daemon install'.\n", stderr)
-                } else {
-                    print("montserratd binary not found.")
-                }
-                exit(1)
-            }
-        case "uninstall":
-            try PrivilegeManager.uninstallDaemon()
-            print("Uninstalled com.cwmoriarty.montserratd")
-        case "status":
-            let loaded = PrivilegeManager.isDaemonLoaded()
-            print("montserratd daemon status: \(loaded ? "RUNNING (Loaded via launchd)" : "STOPPED")")
-            if loaded && PrivilegeManager.isDaemonOutdated() {
-                print("Warning: staged daemon binary in \(EngineRegistry.privilegedSupportDir) is outdated. Run 'sudo montserrat daemon install' to update.")
-            }
-        default:
-            print("Usage: montserrat daemon [start|install|uninstall|status]")
-        }
+        try PrivilegeManager.removeLegacyDaemon()
+        print("Removed legacy com.cwmoriarty.montserratd LaunchDaemon and staged support files.")
     }
 
     static func handleLUKS(args: [String]) throws {
@@ -632,10 +538,10 @@ struct MontserratCLI {
             }
         case "unlock":
             guard let target = rest.first(where: { !$0.hasPrefix("-") }) else {
-                print("Usage: montserrat luks unlock <disk|file> [--passphrase-stdin] [--read-only] [--no-mount]")
+                print("Usage: montserrat luks unlock <disk|file> [--passphrase-stdin] [--read-write] [--no-mount]")
                 exit(1)
             }
-            let readOnly = rest.contains("--read-only") || rest.contains("-r")
+            let readOnly = !(rest.contains("--read-write") || rest.contains("--rw"))
             let mountInner = !rest.contains("--no-mount")
             let passStdin = rest.contains("--passphrase-stdin") || isatty(STDIN_FILENO) == 0
 
@@ -735,10 +641,10 @@ struct MontserratCLI {
                 idx += 1
             }
             guard !pvTargets.isEmpty else {
-                print("Usage: montserrat lvm activate <pv1> [pv2 ...] [--lv <name>] [--read-only] [--no-mount]")
+                print("Usage: montserrat lvm activate <pv1> [pv2 ...] [--lv <name>] [--read-write] [--no-mount]")
                 exit(1)
             }
-            let readOnly = rest.contains("--read-only") || rest.contains("-r")
+            let readOnly = !(rest.contains("--read-write") || rest.contains("--rw"))
             let mountVols = !rest.contains("--no-mount")
             if pvTargets.count > 1 {
                 let s = try ContainerManager.shared.activateMultiPVLVM2(
@@ -894,17 +800,15 @@ struct MontserratCLI {
             }
         case "mount":
             guard let target = pos.first else {
-                print("Usage: montserrat sparsebundle mount <bundle|dmg|disk> [--snapshot <name>] [--volume <N>] [--at <path>] [--rw]")
+                print("Usage: montserrat sparsebundle mount <bundle|dmg|disk> [--snapshot <name>] [--volume <N>] [--at <path>]")
                 exit(1)
             }
-            let readWrite = rest.contains("--rw")
             let session = try BackupBundleManager.shared.mountBackup(
                 target: target,
                 mountPoint: atURL,
                 volumeIndex: volumeIdx,
                 snapshotName: snapshotName,
-                password: password,
-                readWrite: readWrite
+                password: password
             )
             print("Mounted \(session.volumeName) [\(session.containerKind)] -> \(session.mountedVolumePoint ?? session.mapperMountPoint)")
         case "extract":
@@ -980,8 +884,6 @@ struct MontserratCLI {
         print("  fuse2fs (ext4):      \(paths.fuse2fs ?? "Not found")")
         print("  ntfs-3g (ntfs):      \(paths.ntfs3g ?? "Not found")")
         print("  ntfsfix (ntfs):      \(paths.ntfsfix ?? "Not found")")
-        print("  xfsfuse (xfs):       \(paths.xfsfuse ?? "Not found")")
-        print("  btrfsfuse (btrfs):   \(paths.btrfsfuse ?? "Not found")")
         print("  montserrat-mapper:   \(paths.montserratMapper ?? "Not found")")
         print("  legacyfs:            \(paths.legacyfs ?? "Not found")")
         print("  legacyfs-mount:      \(paths.legacyfsMount ?? "Not found")")
@@ -989,8 +891,6 @@ struct MontserratCLI {
         print("  apple-explorer-mnt:  \(paths.appleExplorerMount ?? "Not found")")
         print("  mke2fs / e2fsck:     \(paths.mke2fs ?? "Not found") / \(paths.e2fsck ?? "Not found")")
         print("  mkntfs:              \(paths.mkntfs ?? "Not found")")
-        print("  mkxfs / xfsck:       \(paths.mkxfs ?? "Not found") / \(paths.xfsck ?? "Not found")")
-        print("  mkbtrfs / btrfsck:   \(paths.mkbtrfs ?? "Not found") / \(paths.btrfsck ?? "Not found")")
         let tdPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
         let prPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
         print("  testdisk-ng:         \(tdPath ?? "Optional (https://github.com/cwmoriarty/TestDisk-NG)")")

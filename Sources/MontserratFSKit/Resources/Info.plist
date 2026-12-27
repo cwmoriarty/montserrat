@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.7.3</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.4</string>
     <key>EXAppExtensionAttributes</key>
@@ -98,23 +98,11 @@
             <dict>
                 <key>FSName</key>
                 <string>Linux XFS</string>
-                <key>FSFormatExecutable</key>
-                <string>mkxfs</string>
-                <key>FSRepairExecutable</key>
-                <string>xfsck</string>
-                <key>FSVerificationExecutable</key>
-                <string>xfsck</string>
             </dict>
             <key>Btrfs</key>
             <dict>
                 <key>FSName</key>
                 <string>Linux Btrfs</string>
-                <key>FSFormatExecutable</key>
-                <string>mkbtrfs</string>
-                <key>FSRepairExecutable</key>
-                <string>btrfsck</string>
-                <key>FSVerificationExecutable</key>
-                <string>btrfsck</string>
             </dict>
             <key>F2FS</key>
             <dict>

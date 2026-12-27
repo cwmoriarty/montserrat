@@ -256,7 +256,7 @@ public final class ContainerManager: @unchecked Sendable {
     public func unlockLUKS(
         target: String,
         passphrase: String,
-        readOnly: Bool = false,
+        readOnly: Bool = true,
         mountInnerVolume: Bool = true
     ) throws -> UnlockedContainerSession {
         let target = DiskProbe.normalizeTargetPath(target)
@@ -401,7 +401,7 @@ public final class ContainerManager: @unchecked Sendable {
     public func activateLVM2(
         target: String,
         lvName: String? = nil,
-        readOnly: Bool = false,
+        readOnly: Bool = true,
         mountVolumes: Bool = true
     ) throws -> [UnlockedContainerSession] {
         let target = DiskProbe.normalizeTargetPath(target)
@@ -500,7 +500,7 @@ public final class ContainerManager: @unchecked Sendable {
     public func activateMultiPVLVM2(
         pvPaths: [String],
         lvName: String? = nil,
-        readOnly: Bool = false,
+        readOnly: Bool = true,
         mountVolumes: Bool = true
     ) throws -> UnlockedContainerSession {
         guard !pvPaths.isEmpty else {

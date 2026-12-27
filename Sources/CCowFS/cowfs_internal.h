@@ -26,14 +26,6 @@ static inline void cowfs_secure_zero(void *ptr, size_t len) {
 #endif
 }
 
-#ifndef EUCLEAN
-#ifdef EFTYPE
-#define EUCLEAN EFTYPE
-#else
-#define EUCLEAN EIO
-#endif
-#endif
-
 typedef struct {
     int      fd;
     int      read_only;
@@ -41,52 +33,7 @@ typedef struct {
     uint64_t size;
 } cowfs_fd_backend_t;
 
-typedef struct cowfs_ops {
-    int (*mount)(cowfs_t *fs);
-    void (*unmount)(cowfs_t *fs);
-    int (*sync)(cowfs_t *fs);
-    uint64_t (*root_ino)(const cowfs_t *fs);
-    int (*statfs)(cowfs_t *fs, uint64_t *total_bytes, uint64_t *free_bytes, uint32_t *block_size);
-    int (*getattr)(cowfs_t *fs, uint64_t ino, cowfs_item_attrs_t *out_attrs);
-    int (*setattr)(cowfs_t *fs, uint64_t ino, uint32_t mask, const cowfs_item_attrs_t *in_attrs);
-    int (*lookup)(cowfs_t *fs, uint64_t dir_ino, const char *name, uint64_t *out_ino);
-    int (*readdir)(cowfs_t *fs, uint64_t dir_ino, uint64_t start_cookie, cowfs_dir_cb cb, void *user_ctx);
-    int (*read)(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *out_read);
-    int (*write)(cowfs_t *fs, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *out_written);
-    int (*create)(cowfs_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
-    int (*mkdir)(cowfs_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
-    int (*unlink)(cowfs_t *fs, uint64_t dir_ino, const char *name);
-    int (*rmdir)(cowfs_t *fs, uint64_t dir_ino, const char *name);
-    int (*rename)(cowfs_t *fs, uint64_t old_dir_ino, const char *old_name, uint64_t new_dir_ino, const char *new_name);
-    int (*symlink)(cowfs_t *fs, uint64_t dir_ino, const char *name, const char *target, uint64_t *out_ino);
-    int (*readlink)(cowfs_t *fs, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len);
-} cowfs_ops_t;
-
-struct cowfs_handle {
-    cowfs_kind_t       kind;
-    uint64_t           total_bytes;
-    int                read_only;
-    pthread_mutex_t    lock;
-    void              *io_ctx;
-    cowfs_io_read_fn   read_fn;
-    cowfs_io_write_fn  write_fn;
-    cowfs_io_flush_fn  flush_fn;
-    cowfs_fd_backend_t *owned_fd_backend;
-    const cowfs_ops_t *ops;
-    void              *priv;
-};
-
 int cowfs_open_device_fd(const char *path, int read_only, int *out_fd, uint64_t *out_size, uint32_t *out_align);
-int cowfs_io_read(const cowfs_t *fs, uint64_t off, size_t len, void *buf);
-int cowfs_io_write(cowfs_t *fs, uint64_t off, size_t len, const void *buf);
-
-int cowfs_xfs_mkfs_impl(cowfs_t *fs, const char *label, uint32_t block_size);
-int cowfs_xfs_fsck_impl(cowfs_t *fs, int auto_fix, char *report_buf, size_t report_cap);
-extern const cowfs_ops_t g_cowfs_xfs_ops;
-
-int cowfs_btrfs_mkfs_impl(cowfs_t *fs, const char *label, uint32_t node_size);
-int cowfs_btrfs_fsck_impl(cowfs_t *fs, int auto_fix, char *report_buf, size_t report_cap);
-extern const cowfs_ops_t g_cowfs_btrfs_ops;
 
 static inline uint16_t cfs_le16(const void *p) {
     const uint8_t *b = (const uint8_t *)p;

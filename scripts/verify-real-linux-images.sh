@@ -16,10 +16,8 @@ fi
 LEGACYFS_BIN="$HERE/dist/engines/bin/legacyfs"
 MONTSERRAT_BIN="$HERE/dist/bin/montserrat"
 E2FSCK_BIN="$HERE/dist/engines/sbin/e2fsck"
-XFSCK_BIN="$HERE/dist/engines/sbin/xfsck"
-BTRFSCK_BIN="$HERE/dist/engines/sbin/btrfsck"
 
-for bin in "$LEGACYFS_BIN" "$MONTSERRAT_BIN" "$E2FSCK_BIN" "$XFSCK_BIN" "$BTRFSCK_BIN"; do
+for bin in "$LEGACYFS_BIN" "$MONTSERRAT_BIN" "$E2FSCK_BIN"; do
     if [ ! -x "$bin" ]; then
         echo "Error: required built binary missing or not executable: $bin" >&2
         exit 1
@@ -118,12 +116,6 @@ verify_legacyfs_cat "Btrfs 3-disk RAID5 (degraded: missing disk 2)" \
 # 2. Verify fsck tools on real Linux images
 echo "==> [fsck] Running e2fsck -fn on real Linux ext4.img..."
 "$E2FSCK_BIN" -fn "$WORK/ext4.img"
-
-echo "==> [fsck] Running xfsck -n on real Linux xfs.img..."
-"$XFSCK_BIN" -n "$WORK/xfs.img"
-
-echo "==> [fsck] Running btrfsck -n on real Linux btrfs-zstd.img..."
-"$BTRFSCK_BIN" -n "$WORK/btrfs-zstd.img"
 
 # 3. Verify montserrat CLI probe on every real Linux image
 verify_montserrat_probe() {

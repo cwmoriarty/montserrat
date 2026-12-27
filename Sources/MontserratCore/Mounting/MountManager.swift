@@ -9,9 +9,9 @@ private func darwin_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer
 public final class MountManager: @unchecked Sendable {
     public static let shared = MountManager()
 
-    /// Root-owned runtime state directory so non-root CLI/GUI can read daemon-mounted volumes
-    /// without allowing unprivileged writes to daemon state.
-    public static let systemStateDir = URL(fileURLWithPath: "\(EngineRegistry.privilegedSupportDir)/run", isDirectory: true)
+    /// Root-owned runtime state directory so non-root CLI/GUI can read root-mounted volumes
+    /// without allowing unprivileged writes; `/var/run/montserrat` clears automatically on reboot.
+    public static let systemStateDir = URL(fileURLWithPath: "/var/run/montserrat", isDirectory: true)
 
     private let stateDir: URL
     private let additionalReadOnlyStateDirs: [URL]
@@ -84,8 +84,6 @@ public final class MountManager: @unchecked Sendable {
             "fuse2fs",
             "ntfs-3g",
             "lowntfs-3g",
-            "xfsfuse",
-            "btrfsfuse",
             "montserrat-mapper",
             "legacyfs-mount",
             "apple-explorer-mount",
@@ -166,14 +164,14 @@ public final class MountManager: @unchecked Sendable {
     }
 
     /// Selects ordered FUSE engine binary candidates for a mount request.
-    /// Multi-device pools (OpenZFS vdevs, Btrfs RAID0/1/1C3/1C4/10/5/6) always route through
+    /// Multi-device pools (OpenZFS vdevs, Btrfs RAID0/1/1C3/1C4/10/5/6) route through
     /// `legacyfs-mount` / `fuse-*` so `--extra-dev` member paths are passed through.
-    /// Single-device read-only Btrfs mounts also prefer `fuse-btrfs` / `legacyfs-mount` for full Zstd and RAID profile support.
     public static func engineCandidates(
         for fsKind: FileSystemKind,
         readOnly: Bool = false,
         hasExtraDevices: Bool = false
     ) -> [String] {
+        _ = readOnly
         let base = fsKind.engineCandidates
         if hasExtraDevices {
             let legacyCandidates = base.filter {
@@ -182,9 +180,6 @@ public final class MountManager: @unchecked Sendable {
             if !legacyCandidates.isEmpty {
                 return legacyCandidates
             }
-        }
-        if readOnly && fsKind == .btrfs {
-            return ["fuse-btrfs", "legacyfs-mount", "btrfsfuse"]
         }
         return base
     }
@@ -202,7 +197,7 @@ public final class MountManager: @unchecked Sendable {
         let extraDevs = Array(targetDevices.dropFirst())
         var engineArgs: [String] = []
         let resolvedBinaryName = URL(fileURLWithPath: enginePath).lastPathComponent
-        if fsKind.isExt || fsKind.isCowFS || fsKind.isReadOnlySupported || fsKind.supportsOptInReadWrite {
+        if fsKind.isExt || fsKind.isReadOnlySupported {
             engineArgs.append("-f")
         }
         if resolvedBinaryName == "legacyfs-mount", let fmtFlag = fsKind.legacyFSFormatFlag {
@@ -258,20 +253,7 @@ public final class MountManager: @unchecked Sendable {
         }
 
         let isMultiDevicePool = !extraDevicePaths.isEmpty
-        let effectiveReadOnly: Bool
-        if isMultiDevicePool && fsKind == .btrfs {
-            effectiveReadOnly = true
-        } else if fsKind.supportsOptInReadWrite {
-            effectiveReadOnly = request.readOnly || !request.enableHFSPlusReadWrite
-            if !effectiveReadOnly && !BackupBundleManager.shared.canMountReadWrite(target: targetPath) {
-                throw MontserratError.mountFailed(
-                    targetPath,
-                    details: "HFS+ read-write mounting requires a clean unmounted raw HFS+ volume without Backups.backupdb. Remove --rw to mount read-only."
-                )
-            }
-        } else {
-            effectiveReadOnly = request.readOnly || fsKind.isReadOnlySupported
-        }
+        let effectiveReadOnly = request.readOnly || fsKind.isReadOnlySupported || isMultiDevicePool
         let fsState = probeResult?.state ?? volInfo?.fileSystem.state ?? .unknown
         let isUnclean = (fsState == .needsRecovery || fsState == .needsCheck || fsState == .backupSuperblockRecoverable)
         if !effectiveReadOnly && !request.allowUnclean && isUnclean {

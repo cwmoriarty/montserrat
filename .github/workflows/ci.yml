@@ -76,7 +76,7 @@ jobs:
 
       - name: Verify macOS 13 Deployment Target
         run: |
-          for bin in dist/bin/montserrat dist/bin/montserratd dist/bin/MontserratApp dist/engines/bin/legacyfs; do
+          for bin in dist/bin/montserrat dist/bin/MontserratApp dist/engines/bin/legacyfs; do
             echo "==> Checking deployment target for $bin"
             minos_lines="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/,/sdk/ { if ($1 == "minos") print $2 }')"
             if [ -z "$minos_lines" ]; then
@@ -90,7 +90,7 @@ jobs:
               fi
             done <<< "$minos_lines"
           done
-          if otool -L dist/bin/MontserratApp dist/bin/montserrat dist/bin/montserratd | grep -q "FSKit.framework"; then
+          if otool -L dist/bin/MontserratApp dist/bin/montserrat | grep -q "FSKit.framework"; then
             echo "error: host binaries must not hard-link FSKit.framework (breaks macOS 13/14)"
             exit 1
           fi

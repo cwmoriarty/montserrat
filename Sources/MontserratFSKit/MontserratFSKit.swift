@@ -3,7 +3,6 @@ import MontserratCore
 import CExt2FS
 import CLegacyFS
 import CAppleExplorer
-import CCowFS
 
 public enum FSKitSupport {
     public static var isSupportedOnCurrentOS: Bool {
@@ -1423,19 +1422,18 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     }
 }
 
-/// FSKit Volume backed by CAppleExplorer (Classic HFS, HFS+ Backups.backupdb, APFS Snapshots, and opt-in HFS+ RW)
+/// Read-only FSKit Volume backed by CAppleExplorer (Classic HFS, HFS+, Backups.backupdb, and APFS Snapshots)
 @available(macOS 15.4, *)
 public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, @unchecked Sendable {
     private let gate = VolumeHandleGate()
     public let blockResource: FSBlockDeviceResource?
     public let rawDevicePath: String
-    public let isReadOnly: Bool
+    public let isReadOnly: Bool = true
     public var isMounted: Bool { gate.isMounted }
 
-    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource, readOnly: Bool = true) {
+    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, resource: FSBlockDeviceResource) {
         self.blockResource = resource
         self.rawDevicePath = "/dev/\(resource.bsdName)"
-        self.isReadOnly = readOnly || !resource.isWritable
         super.init(volumeID: volumeID, volumeName: volumeName)
         _ = gate.mountIfNeeded { [self] in openViaResource(resource) }
     }
@@ -1453,21 +1451,9 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
             return (got == length) ? 0 : Int32(-EIO)
         }
 
-        let writeFn: aex_write_fn = { rawCtx, offset, length, buffer in
-            guard let rawCtx, let buffer else { return Int32(-EINVAL) }
-            let box = Unmanaged<FSBlockDeviceIOBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-            return box.writeBytes(offset: offset, buffer: buffer, length: length)
-        }
-
         var handle: OpaquePointer?
-        let rc: Int32
-        if isReadOnly {
-            var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 0)
-            rc = aex_open_io(readFn, ctxPtr, totalBytes, &opts, &handle)
-        } else {
-            var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 1)
-            rc = aex_open_io_rw(readFn, writeFn, ctxPtr, totalBytes, &opts, &handle)
-        }
+        var opts = aex_open_options_t(partition_index: -1, volume_index: -1, snapshot_name: nil, password: nil, writable: 0)
+        let rc = aex_open_io(readFn, ctxPtr, totalBytes, &opts, &handle)
         guard rc == 0, let handle else { return nil }
         return (handle, bridge)
     }
@@ -1524,14 +1510,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         reply()
     }
 
-    public func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(nil)
-            return
-        }
-        let rc = gate.withHandle { aex_sync($0) } ?? 0
-        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-    }
+    public func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) { reply(nil) }
     public func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) { reply(nil) }
     public var maximumLinkCount: Int { 65000 }
     public var maximumNameLength: Int { 255 }
@@ -1571,129 +1550,23 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let isDir = (type == .directory)
-        let mode = newAttributes.isValid(.mode) ? newAttributes.mode : (isDir ? 0o755 : 0o644)
-
-        let res: (Int32, UInt64)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? aex_root_ino(h)
-            var outIno: UInt64 = 0
-            let rc = nameStr.withCString {
-                isDir ? aex_mkdir(h, dirIno, $0, mode, &outIno)
-                      : aex_create(h, dirIno, $0, mode, &outIno)
-            }
-            return (rc, outIno)
-        }
-        guard let (rc, outIno) = res else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(Ext4FSItem(inodeNumber: outIno, itemType: isDir ? 2 : 1), name, nil)
-        } else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
+        reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     public func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem, attributes newAttributes: FSItem.SetAttributesRequest, linkContents contents: FSFileName, replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty, let targetStr = contents.string else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, UInt64)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? aex_root_ino(h)
-            var outIno: UInt64 = 0
-            let rc = nameStr.withCString { cName in
-                targetStr.withCString { cTarget in
-                    aex_symlink(h, dirIno, cName, cTarget, &outIno)
-                }
-            }
-            return (rc, outIno)
-        }
-        guard let (rc, outIno) = res else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(Ext4FSItem(inodeNumber: outIno, itemType: 3), name, nil)
-        } else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
+        reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     public func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
-        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(isReadOnly ? EROFS : ENOTSUP)))
+        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     public func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName, to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let oldName = sourceName.string, !oldName.isEmpty,
-              let newName = destinationName.string, !newName.isEmpty else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let oldDirOpt = (sourceDirectory as? Ext4FSItem)?.inodeNumber
-        let newDirOpt = (destinationDirectory as? Ext4FSItem)?.inodeNumber
-        guard let rc = gate.withHandle({ h -> Int32 in
-            let oldDir = oldDirOpt ?? aex_root_ino(h)
-            let newDir = newDirOpt ?? aex_root_ino(h)
-            return oldName.withCString { cOld in
-                newName.withCString { cNew in
-                    aex_rename(h, oldDir, cOld, newDir, cNew)
-                }
-            }
-        }) else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        reply(rc == 0 ? destinationName : nil, rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     public func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let knownDir = ((item as? Ext4FSItem)?.itemType == 2)
-        let itemInoOpt = (item as? Ext4FSItem)?.inodeNumber
-        guard let rc = gate.withHandle({ h -> Int32 in
-            let dirIno = dirInoOpt ?? aex_root_ino(h)
-            var isDir = knownDir
-            if !isDir, let itemIno = itemInoOpt {
-                var cAttr = aex_attr_t()
-                if aex_getattr(h, itemIno, &cAttr) == 0 && cAttr.ftype == AEX_FT_DIR {
-                    isDir = true
-                }
-            }
-            return nameStr.withCString { cName in
-                isDir ? aex_rmdir(h, dirIno, cName) : aex_unlink(h, dirIno, cName)
-            }
-        }) else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+        reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     private func buildAttributes(from cAttr: aex_attr_t) -> FSItem.Attributes {
@@ -1701,7 +1574,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         attrs.fileID = FSItem.Identifier(rawValue: cAttr.ino) ?? .invalid
         attrs.uid = cAttr.uid
         attrs.gid = cAttr.gid
-        attrs.mode = isReadOnly ? (cAttr.mode & ~UInt32(0o222)) : cAttr.mode
+        attrs.mode = cAttr.mode & ~UInt32(0o222)
         attrs.size = cAttr.size
         attrs.allocSize = ((cAttr.size + 4095) / 4096) * 4096
         attrs.linkCount = max(cAttr.nlink, 1)
@@ -1737,55 +1610,7 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let hasMode = newAttributes.isValid(.mode)
-        let reqMode = hasMode ? newAttributes.mode : 0
-        let hasAccessTime = newAttributes.isValid(.accessTime)
-        let hasModifyTime = newAttributes.isValid(.modifyTime)
-        let reqAt = hasAccessTime ? Int64(newAttributes.accessTime.tv_sec) : 0
-        let reqMt = hasModifyTime ? Int64(newAttributes.modifyTime.tv_sec) : 0
-        let hasSize = newAttributes.isValid(.size)
-        let reqSize = hasSize ? newAttributes.size : 0
-
-        let res: (Int32, aex_attr_t, FSItem.Attribute)? = gate.withHandle { h in
-            let ino = inoOpt ?? aex_root_ino(h)
-            var consumed: FSItem.Attribute = []
-            if hasMode {
-                let rc = aex_chmod(h, ino, reqMode)
-                if rc != 0 { return (rc, aex_attr_t(), consumed) }
-                consumed.insert(.mode)
-            }
-            if hasModifyTime || hasAccessTime {
-                let rc = aex_utimens(h, ino, reqAt, reqMt)
-                if rc != 0 { return (rc, aex_attr_t(), consumed) }
-                if hasAccessTime { consumed.insert(.accessTime) }
-                if hasModifyTime { consumed.insert(.modifyTime) }
-            }
-            if hasSize {
-                let rc = aex_truncate(h, ino, reqSize)
-                if rc != 0 { return (rc, aex_attr_t(), consumed) }
-                consumed.insert(.size)
-            }
-            var cAttr = aex_attr_t()
-            let getRc = aex_getattr(h, ino, &cAttr)
-            return (getRc, cAttr, consumed)
-        }
-        guard let (rc, cAttr, consumed) = res else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc != 0 {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-            return
-        }
-        if !consumed.isEmpty {
-            newAttributes.consumedAttributes = consumed
-        }
-        reply(buildAttributes(from: cAttr), nil)
+        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
     private final class AEXDirPackContext {
@@ -1904,684 +1729,21 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
     }
 
     public func write(contents: Data, to item: FSItem, at offset: off_t, replyHandler reply: @escaping @Sendable (Int, (any Error)?) -> Void) {
-        guard !isReadOnly else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard offset >= 0 else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        if contents.isEmpty {
-            reply(0, nil)
-            return
-        }
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int, Int32)? = gate.withHandle { h in
-            let ino = inoOpt ?? aex_root_ino(h)
-            var written = 0
-            let rc = contents.withUnsafeBytes { rawBuf -> Int32 in
-                guard let base = rawBuf.baseAddress else { return -EINVAL }
-                var outW = 0
-                let r = aex_write(h, ino, UInt64(offset), contents.count, base, &outW)
-                written = outW
-                return r
-            }
-            return (written, rc)
-        }
-        guard let (written, rc) = res else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(written, nil)
-        } else {
-            reply(written, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
+        reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 }
 
-/// Read-write FSKit Volume backed by CCowFS (XFS v4/v5 and Btrfs Copy-on-Write)
-@available(macOS 15.4, *)
-public final class CowFSKitVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, @unchecked Sendable {
-    private let gate = VolumeHandleGate()
-    public let kind: cowfs_kind_t
-    public let blockResource: FSBlockDeviceResource?
-    public let rawDevicePath: String
-    public let isReadOnly: Bool
-    public var isMounted: Bool { gate.isMounted }
-
-    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, kind: cowfs_kind_t, devicePath: String, readOnly: Bool = false) {
-        self.kind = kind
-        self.blockResource = nil
-        self.rawDevicePath = devicePath
-        self.isReadOnly = readOnly
-        super.init(volumeID: volumeID, volumeName: volumeName)
-
-        var handle: OpaquePointer?
-        if cowfs_mount_path(kind, devicePath, readOnly ? 1 : 0, &handle) == 0, let handle {
-            gate.setHandle(handle, ioBridge: nil)
-        }
-    }
-
-    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, kind: cowfs_kind_t, resource: FSBlockDeviceResource, readOnly: Bool = false) {
-        self.kind = kind
-        self.blockResource = resource
-        self.rawDevicePath = "/dev/\(resource.bsdName)"
-        self.isReadOnly = readOnly || !resource.isWritable
-        super.init(volumeID: volumeID, volumeName: volumeName)
-        _ = gate.mountIfNeeded { [self] in openViaResource(resource) }
-    }
-
-    private func openViaResource(_ resource: FSBlockDeviceResource) -> (OpaquePointer, FSBlockDeviceIOBridge?)? {
-        let bridge = FSBlockDeviceIOBridge(resource: resource)
-        let ctxPtr = Unmanaged.passUnretained(bridge).toOpaque()
-        let totalBytes = UInt64(max(resource.blockCount, 0)) * UInt64(max(resource.blockSize, 512))
-
-        let readFn: cowfs_io_read_fn = { rawCtx, offset, length, buffer in
-            guard let rawCtx, let buffer else { return Int32(-EINVAL) }
-            if length == 0 { return 0 }
-            let box = Unmanaged<FSBlockDeviceIOBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-            let got = box.readInto(offset: offset, length: length, destination: buffer)
-            return (got == length) ? 0 : Int32(-EIO)
-        }
-
-        let writeFn: cowfs_io_write_fn = { rawCtx, offset, length, buffer in
-            guard let rawCtx, let buffer else { return Int32(-EINVAL) }
-            let box = Unmanaged<FSBlockDeviceIOBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-            return box.writeBytes(offset: offset, buffer: buffer, length: length)
-        }
-
-        let flushFn: cowfs_io_flush_fn = { rawCtx in
-            guard let rawCtx else { return 0 }
-            let box = Unmanaged<FSBlockDeviceIOBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-            do {
-                try box.resource.metadataFlush()
-                return 0
-            } catch {
-                return Int32(-EIO)
-            }
-        }
-
-        var handle: OpaquePointer?
-        let rc = cowfs_mount_io(
-            kind,
-            totalBytes,
-            isReadOnly ? 1 : 0,
-            ctxPtr,
-            readFn,
-            isReadOnly ? nil : writeFn,
-            flushFn,
-            &handle
-        )
-        guard rc == 0, let handle else { return nil }
-        return (handle, bridge)
-    }
-
-    deinit {
-        gate.unmount { cowfs_unmount($0) }
-    }
-
-    public var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
-        let caps = FSVolume.SupportedCapabilities()
-        caps.supportsPersistentObjectIDs = true
-        caps.supportsSymbolicLinks = true
-        caps.supportsJournal = true
-        caps.supportsActiveJournal = true
-        return caps
-    }
-
-    public var volumeStatistics: FSStatFSResult {
-        let fsName = (kind == COWFS_KIND_XFS) ? "xfs" : "btrfs"
-        let stat = FSStatFSResult(fileSystemTypeName: fsName)
-        let res: (UInt64, UInt64, UInt32)? = gate.withHandle { h in
-            var totalBytes: UInt64 = 0
-            var freeBytes: UInt64 = 0
-            var bsize: UInt32 = 4096
-            _ = cowfs_statfs(h, &totalBytes, &freeBytes, &bsize)
-            return (totalBytes, freeBytes, bsize)
-        }
-        guard let (totalBytes, freeBytes, bsize) = res else {
-            stat.blockSize = 4096
-            stat.ioSize = 65536
-            return stat
-        }
-        let bs = max(Int(bsize), 512)
-        stat.blockSize = bs
-        stat.ioSize = max(bs * 16, 65536)
-        stat.totalBytes = totalBytes
-        stat.freeBytes = freeBytes
-        stat.availableBytes = freeBytes
-        stat.totalBlocks = totalBytes / UInt64(bs)
-        stat.freeBlocks = freeBytes / UInt64(bs)
-        stat.availableBlocks = freeBytes / UInt64(bs)
-        return stat
-    }
-
-    public func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        var mountErr: Int32 = -EIO
-        let ok = gate.mountIfNeeded { [self] in
-            if let resource = blockResource {
-                return openViaResource(resource)
-            }
-            var handle: OpaquePointer?
-            let rc = cowfs_mount_path(kind, rawDevicePath, isReadOnly ? 1 : 0, &handle)
-            mountErr = rc
-            guard rc == 0, let handle else { return nil }
-            return (handle, nil)
-        }
-        reply(ok ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-mountErr)))
-    }
-
-    public func unmount(replyHandler reply: @escaping @Sendable () -> Void) {
-        gate.unmount { cowfs_unmount($0) }
-        reply()
-    }
-
-    public func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        let rc = gate.withHandle { cowfs_sync($0) } ?? 0
-        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-    }
-
-    public func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        reply(nil)
-    }
-
-    public var maximumLinkCount: Int { 65000 }
-    public var maximumNameLength: Int { 255 }
-    public var restrictsOwnershipChanges: Bool { true }
-    public var truncatesLongNames: Bool { false }
-
-    public func activate(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (FSItem?, (any Error)?) -> Void) {
-        let rootIno = gate.withHandle { cowfs_root_ino($0) } ?? 256
-        reply(Ext4FSItem(inodeNumber: rootIno, itemType: 2), nil)
-    }
-
-    public func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void) {
-        reply(nil)
-    }
-
-    public func lookupItem(named name: FSFileName, inDirectory directory: FSItem, replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        guard let nameStr = name.string, !nameStr.isEmpty else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, UInt64)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? cowfs_root_ino(h)
-            var foundIno: UInt64 = 0
-            let rc = nameStr.withCString { cowfs_lookup(h, dirIno, $0, &foundIno) }
-            return (rc, foundIno)
-        }
-        guard let (rc, foundIno) = res else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(Ext4FSItem(inodeNumber: foundIno), name, nil)
-        } else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
-    }
-
-    public func createItem(
-        named name: FSFileName,
-        type: FSItem.ItemType,
-        inDirectory directory: FSItem,
-        attributes newAttributes: FSItem.SetAttributesRequest,
-        replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let isDir = (type == .directory)
-        let mode = newAttributes.isValid(.mode) ? newAttributes.mode : (isDir ? 0o755 : 0o644)
-
-        let res: (Int32, UInt64)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? cowfs_root_ino(h)
-            var outIno: UInt64 = 0
-            let rc = nameStr.withCString {
-                isDir ? cowfs_mkdir(h, dirIno, $0, mode, &outIno)
-                      : cowfs_create(h, dirIno, $0, mode, &outIno)
-            }
-            return (rc, outIno)
-        }
-        guard let (rc, outIno) = res else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(Ext4FSItem(inodeNumber: outIno, itemType: isDir ? 2 : 1), name, nil)
-        } else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
-    }
-
-    public func createSymbolicLink(
-        named name: FSFileName,
-        inDirectory directory: FSItem,
-        attributes newAttributes: FSItem.SetAttributesRequest,
-        linkContents contents: FSFileName,
-        replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, (any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty, let targetStr = contents.string else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, UInt64)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? cowfs_root_ino(h)
-            var outIno: UInt64 = 0
-            let rc = nameStr.withCString { cName in
-                targetStr.withCString { cTarget in
-                    cowfs_symlink(h, dirIno, cName, cTarget, &outIno)
-                }
-            }
-            return (rc, outIno)
-        }
-        guard let (rc, outIno) = res else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(Ext4FSItem(inodeNumber: outIno, itemType: 3), name, nil)
-        } else {
-            reply(nil, nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
-    }
-
-    public func createLink(
-        to item: FSItem,
-        named name: FSFileName,
-        inDirectory directory: FSItem,
-        replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void
-    ) {
-        reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)))
-    }
-
-    public func renameItem(
-        _ item: FSItem,
-        inDirectory sourceDirectory: FSItem,
-        named sourceName: FSFileName,
-        to destinationName: FSFileName,
-        inDirectory destinationDirectory: FSItem,
-        overItem: FSItem?,
-        replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let oldName = sourceName.string, !oldName.isEmpty,
-              let newName = destinationName.string, !newName.isEmpty else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let oldDirOpt = (sourceDirectory as? Ext4FSItem)?.inodeNumber
-        let newDirOpt = (destinationDirectory as? Ext4FSItem)?.inodeNumber
-        guard let rc = gate.withHandle({ h -> Int32 in
-            let oldDir = oldDirOpt ?? cowfs_root_ino(h)
-            let newDir = newDirOpt ?? cowfs_root_ino(h)
-            return oldName.withCString { cOld in
-                newName.withCString { cNew in
-                    cowfs_rename(h, oldDir, cOld, newDir, cNew)
-                }
-            }
-        }) else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        reply(rc == 0 ? destinationName : nil, rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-    }
-
-    public func removeItem(
-        _ item: FSItem,
-        named name: FSFileName,
-        fromDirectory directory: FSItem,
-        replyHandler reply: @escaping @Sendable ((any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard let nameStr = name.string, !nameStr.isEmpty else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let knownDir = ((item as? Ext4FSItem)?.itemType == 2)
-        let itemInoOpt = (item as? Ext4FSItem)?.inodeNumber
-        guard let rc = gate.withHandle({ h -> Int32 in
-            let dirIno = dirInoOpt ?? cowfs_root_ino(h)
-            var isDir = knownDir
-            if !isDir, let itemIno = itemInoOpt {
-                var cAttrs = cowfs_item_attrs_t()
-                if cowfs_getattr(h, itemIno, &cAttrs) == 0 && cAttrs.file_type == 2 {
-                    isDir = true
-                }
-            }
-            return nameStr.withCString { cName in
-                isDir ? cowfs_rmdir(h, dirIno, cName) : cowfs_unlink(h, dirIno, cName)
-            }
-        }) else {
-            reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        reply(rc == 0 ? nil : NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-    }
-
-    private func buildAttributes(from cAttrs: cowfs_item_attrs_t) -> FSItem.Attributes {
-        let attrs = FSItem.Attributes()
-        attrs.fileID = FSItem.Identifier(rawValue: cAttrs.ino) ?? .invalid
-        attrs.uid = cAttrs.uid
-        attrs.gid = cAttrs.gid
-        attrs.mode = isReadOnly ? (cAttrs.mode & ~UInt32(0o222)) : cAttrs.mode
-        attrs.size = cAttrs.size
-        attrs.allocSize = cAttrs.alloc_size
-        attrs.linkCount = max(cAttrs.nlink, 1)
-        attrs.accessTime = timespec(tv_sec: Int(cAttrs.atime_sec), tv_nsec: 0)
-        attrs.modifyTime = timespec(tv_sec: Int(cAttrs.mtime_sec), tv_nsec: 0)
-        attrs.changeTime = timespec(tv_sec: Int(cAttrs.ctime_sec), tv_nsec: 0)
-        switch cAttrs.file_type {
-        case 1: attrs.type = .file
-        case 2: attrs.type = .directory
-        case 3: attrs.type = .symlink
-        default: attrs.type = .unknown
-        }
-        return attrs
-    }
-
-    public func getAttributes(
-        _ desiredAttributes: FSItem.GetAttributesRequest,
-        of item: FSItem,
-        replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void
-    ) {
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, cowfs_item_attrs_t)? = gate.withHandle { h in
-            let ino = inoOpt ?? cowfs_root_ino(h)
-            var cAttrs = cowfs_item_attrs_t()
-            let rc = cowfs_getattr(h, ino, &cAttrs)
-            return (rc, cAttrs)
-        }
-        guard let (rc, cAttrs) = res else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        guard rc == 0 else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-            return
-        }
-        reply(buildAttributes(from: cAttrs), nil)
-    }
-
-    public func setAttributes(
-        _ newAttributes: FSItem.SetAttributesRequest,
-        on item: FSItem,
-        replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        var cAttrs = cowfs_item_attrs_t()
-        var mask: UInt32 = 0
-        var consumed: FSItem.Attribute = []
-
-        if newAttributes.isValid(.mode) {
-            cAttrs.mode = newAttributes.mode
-            mask |= UInt32(COWFS_ATTR_MODE)
-            consumed.insert(.mode)
-        }
-        if newAttributes.isValid(.uid) {
-            cAttrs.uid = newAttributes.uid
-            mask |= UInt32(COWFS_ATTR_UID)
-            consumed.insert(.uid)
-        }
-        if newAttributes.isValid(.gid) {
-            cAttrs.gid = newAttributes.gid
-            mask |= UInt32(COWFS_ATTR_GID)
-            consumed.insert(.gid)
-        }
-        if newAttributes.isValid(.modifyTime) {
-            cAttrs.mtime_sec = Int64(newAttributes.modifyTime.tv_sec)
-            mask |= UInt32(COWFS_ATTR_MTIME)
-            consumed.insert(.modifyTime)
-        }
-        if newAttributes.isValid(.accessTime) {
-            cAttrs.atime_sec = Int64(newAttributes.accessTime.tv_sec)
-            mask |= UInt32(COWFS_ATTR_ATIME)
-            consumed.insert(.accessTime)
-        }
-        if newAttributes.isValid(.size) {
-            cAttrs.size = newAttributes.size
-            mask |= UInt32(COWFS_ATTR_SIZE)
-            consumed.insert(.size)
-        }
-
-        let res: (Int32, cowfs_item_attrs_t)? = gate.withHandle { h in
-            let ino = inoOpt ?? cowfs_root_ino(h)
-            if mask != 0 {
-                var inAttrs = cAttrs
-                let rc = cowfs_setattr(h, ino, mask, &inAttrs)
-                if rc != 0 { return (rc, cowfs_item_attrs_t()) }
-            }
-            var updated = cowfs_item_attrs_t()
-            let getRc = cowfs_getattr(h, ino, &updated)
-            return (getRc, updated)
-        }
-        guard let (rc, updated) = res else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc != 0 {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-            return
-        }
-        if mask != 0 {
-            newAttributes.consumedAttributes = consumed
-        }
-        reply(buildAttributes(from: updated), nil)
-    }
-
-    private func computeDirectoryVerifier(handle h: OpaquePointer, dirIno: UInt64) -> FSDirectoryVerifier {
-        var cAttrs = cowfs_item_attrs_t()
-        guard cowfs_getattr(h, dirIno, &cAttrs) == 0, cAttrs.file_type == 2 else {
-            return FSDirectoryVerifier(rawValue: 1)
-        }
-        let mixed = (UInt64(bitPattern: cAttrs.mtime_sec) &<< 32) ^ UInt64(bitPattern: cAttrs.ctime_sec) ^ cAttrs.size
-        return FSDirectoryVerifier(rawValue: mixed == 0 ? 1 : mixed)
-    }
-
-    internal func directoryVerifier(for dirIno: UInt64) -> FSDirectoryVerifier {
-        gate.withHandle { computeDirectoryVerifier(handle: $0, dirIno: dirIno) } ?? FSDirectoryVerifier(rawValue: 1)
-    }
-
-    public func enumerateDirectory(
-        _ directory: FSItem,
-        startingAt cookie: FSDirectoryCookie,
-        verifier: FSDirectoryVerifier,
-        attributes: FSItem.GetAttributesRequest?,
-        packer: FSDirectoryEntryPacker,
-        replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, (any Error)?) -> Void
-    ) {
-        let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, FSDirectoryVerifier)? = gate.withHandle { h in
-            let dirIno = dirInoOpt ?? cowfs_root_ino(h)
-            var dirAttrs = cowfs_item_attrs_t()
-            let attrRc = cowfs_getattr(h, dirIno, &dirAttrs)
-            if attrRc != 0 { return (attrRc, verifier) }
-            if dirAttrs.file_type != 2 { return (-ENOTDIR, verifier) }
-            let rc = cowfs_readdir(h, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
-                guard let userCtx, let cName else { return 0 }
-                let unmanagedPacker = Unmanaged<FSDirectoryEntryPacker>.fromOpaque(userCtx).takeUnretainedValue()
-                let itemType: FSItem.ItemType
-                switch fType {
-                case 1: itemType = .file
-                case 2: itemType = .directory
-                case 3: itemType = .symlink
-                default: itemType = .unknown
-                }
-                let ok = unmanagedPacker.packEntry(
-                    name: FSFileName(string: String(cString: cName)),
-                    itemType: itemType,
-                    itemID: FSItem.Identifier(rawValue: ino) ?? .invalid,
-                    nextCookie: FSDirectoryCookie(rawValue: nextCookie),
-                    attributes: nil
-                )
-                return ok ? 0 : 1
-            }, Unmanaged.passUnretained(packer).toOpaque())
-            if rc != 0 { return (rc, verifier) }
-            return (0, computeDirectoryVerifier(handle: h, dirIno: dirIno))
-        }
-        guard let (rc, newVerifier) = res else {
-            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc != 0 {
-            reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-            return
-        }
-        reply(newVerifier, nil)
-    }
-
-    public func readSymbolicLink(_ item: FSItem, replyHandler reply: @escaping @Sendable (FSFileName?, (any Error)?) -> Void) {
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, String)? = gate.withHandle { h in
-            let ino = inoOpt ?? cowfs_root_ino(h)
-            var buf = [CChar](repeating: 0, count: 4096)
-            var outLen: Int = 0
-            let rc = cowfs_readlink(h, ino, &buf, buf.count, &outLen)
-            if rc == 0 {
-                let target = buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-                return (0, target)
-            }
-            return (rc, "")
-        }
-        guard let (rc, target) = res else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(FSFileName(string: target), nil)
-        } else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
-    }
-
-    public func read(
-        from item: FSItem,
-        at offset: off_t,
-        length: Int,
-        into buffer: FSMutableFileDataBuffer,
-        replyHandler reply: @escaping @Sendable (Int, (any Error)?) -> Void
-    ) {
-        guard offset >= 0, length >= 0 else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        if length == 0 {
-            reply(0, nil)
-            return
-        }
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int, Int32)? = gate.withHandle { h in
-            let ino = inoOpt ?? cowfs_root_ino(h)
-            var actuallyRead = 0
-            var readErr: Int32 = 0
-            buffer.withUnsafeMutableBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else {
-                    readErr = -EINVAL
-                    return
-                }
-                let clampedLen = min(length, rawBuf.count)
-                var got = 0
-                let rc = cowfs_read(h, ino, UInt64(offset), clampedLen, base, &got)
-                if rc == 0 {
-                    actuallyRead = got
-                } else {
-                    readErr = rc
-                }
-            }
-            return (actuallyRead, readErr)
-        }
-        guard let (actuallyRead, readErr) = res else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if readErr == 0 {
-            reply(actuallyRead, nil)
-        } else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(-readErr)))
-        }
-    }
-
-    public func write(
-        contents: Data,
-        to item: FSItem,
-        at offset: off_t,
-        replyHandler reply: @escaping @Sendable (Int, (any Error)?) -> Void
-    ) {
-        guard !isReadOnly else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
-            return
-        }
-        guard offset >= 0 else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
-            return
-        }
-        if contents.isEmpty {
-            reply(0, nil)
-            return
-        }
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int, Int32)? = gate.withHandle { h in
-            let ino = inoOpt ?? cowfs_root_ino(h)
-            var written = 0
-            let rc = contents.withUnsafeBytes { rawBuf -> Int32 in
-                guard let base = rawBuf.baseAddress else { return -EINVAL }
-                var outW = 0
-                let r = cowfs_write(h, ino, UInt64(offset), contents.count, base, &outW)
-                written = outW
-                return r
-            }
-            return (written, rc)
-        }
-        guard let (written, rc) = res else {
-            reply(0, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        if rc == 0 {
-            reply(written, nil)
-        } else {
-            reply(written, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-        }
-    }
-}
-
-/// Native FSKit Unary File System Extension (Read-Write ext2/3/4, XFS, Btrfs, and Read-Only legacyfs formats)
+/// Native FSKit Unary File System Extension (Read-Write ext2/3/4 and Read-Only legacyfs / apple-explorer formats)
 @available(macOS 15.4, *)
 public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
     private enum ManagedVolume {
         case ext4(Ext4FSVolume)
-        case cow(CowFSKitVolume)
         case legacy(LegacyFSVolume)
         case apple(AppleExplorerFSVolume)
 
         func unmount(replyHandler: @escaping @Sendable () -> Void) {
             switch self {
             case .ext4(let v): v.unmount(replyHandler: replyHandler)
-            case .cow(let v): v.unmount(replyHandler: replyHandler)
             case .legacy(let v): v.unmount(replyHandler: replyHandler)
             case .apple(let v): v.unmount(replyHandler: replyHandler)
             }
@@ -2592,7 +1754,6 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
     private var volumesByResourceKey: [String: ManagedVolume] = [:]
 
     public var activeVolume: Ext4FSVolume?
-    public var activeCowVolume: CowFSKitVolume?
     public var activeLegacyVolume: LegacyFSVolume?
     public var activeAppleVolume: AppleExplorerFSVolume?
 
@@ -2612,7 +1773,6 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         volumesByResourceKey[resource.bsdName] = managed
         switch managed {
         case .ext4(let v): activeVolume = v
-        case .cow(let v): activeCowVolume = v
         case .legacy(let v): activeLegacyVolume = v
         case .apple(let v): activeAppleVolume = v
         }
@@ -2651,11 +1811,6 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         return tokens.contains("rdonly") || tokens.contains("ro") || tokens.contains("-r")
     }
 
-    private static func requestsReadWrite(options: FSTaskOptions) -> Bool {
-        let tokens = taskOptionTokens(from: options)
-        return tokens.contains("rw")
-    }
-
     public func loadResource(
         resource: FSResource,
         options: FSTaskOptions,
@@ -2675,62 +1830,14 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         let volumeID = FSVolume.Identifier()
         let volumeName = FSFileName(string: probe.label ?? probe.fileSystem.displayName)
         let requestedReadOnly = Self.requestsReadOnly(options: options)
-        let requestedReadWrite = Self.requestsReadWrite(options: options)
         let readOnly = !blockResource.isWritable || probe.fileSystem.isReadOnlySupported || requestedReadOnly
 
-        if probe.fileSystem.isCowFS {
-            if readOnly || !requestedReadWrite {
-                let legacyVol = LegacyFSVolume(
-                    volumeID: volumeID,
-                    volumeName: volumeName,
-                    resource: blockResource
-                )
-                if legacyVol.isMounted {
-                    registerVolume(.legacy(legacyVol), for: blockResource)
-                    reply(legacyVol, nil)
-                    return
-                }
-            }
-            let cowKind: cowfs_kind_t = (probe.fileSystem == .xfs) ? COWFS_KIND_XFS : COWFS_KIND_BTRFS
-            let cowVol = CowFSKitVolume(
-                volumeID: volumeID,
-                volumeName: volumeName,
-                kind: cowKind,
-                resource: blockResource,
-                readOnly: readOnly || !requestedReadWrite
-            )
-            guard cowVol.isMounted else {
-                reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
-                return
-            }
-            registerVolume(.cow(cowVol), for: blockResource)
-            reply(cowVol, nil)
-            return
-        }
-
         if probe.fileSystem == .hfs || probe.fileSystem == .hfsplus {
-            // Fail closed: Classic HFS is always read-only, and HFS+ defaults to read-only
-            // unless explicitly requested as rw AND verified clean/unjournaled/non-Time-Machine.
-            let devPath = "/dev/\(blockResource.bsdName)"
-            let allowHFSPlusRW = (probe.fileSystem == .hfsplus) &&
-                                 !readOnly &&
-                                 requestedReadWrite &&
-                                 BackupBundleManager.shared.canMountReadWrite(target: devPath)
-            let wantReadOnly = !allowHFSPlusRW
-            var appleVol = AppleExplorerFSVolume(
+            let appleVol = AppleExplorerFSVolume(
                 volumeID: volumeID,
                 volumeName: volumeName,
-                resource: blockResource,
-                readOnly: wantReadOnly
+                resource: blockResource
             )
-            if !appleVol.isMounted && !wantReadOnly {
-                appleVol = AppleExplorerFSVolume(
-                    volumeID: volumeID,
-                    volumeName: volumeName,
-                    resource: blockResource,
-                    readOnly: true
-                )
-            }
             guard appleVol.isMounted else {
                 reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: [NSLocalizedDescriptionKey: "Failed to load \(probe.fileSystem.displayName) volume"]))
                 return
@@ -2783,11 +1890,8 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
         registryLock.lock()
         var matched = volumesByResourceKey.removeValue(forKey: key)
         if matched == nil {
-            // Fallback check against legacy single-slot properties if set directly.
             if let v = activeVolume, v.blockResource?.bsdName == key {
                 matched = .ext4(v)
-            } else if let v = activeCowVolume, v.blockResource?.bsdName == key {
-                matched = .cow(v)
             } else if let v = activeLegacyVolume, v.blockResource?.bsdName == key {
                 matched = .legacy(v)
             } else if let v = activeAppleVolume, v.blockResource?.bsdName == key {
@@ -2798,8 +1902,6 @@ public final class Ext4FSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOp
             switch matched {
             case .ext4(let v):
                 if activeVolume === v { activeVolume = nil }
-            case .cow(let v):
-                if activeCowVolume === v { activeCowVolume = nil }
             case .legacy(let v):
                 if activeLegacyVolume === v { activeLegacyVolume = nil }
             case .apple(let v):

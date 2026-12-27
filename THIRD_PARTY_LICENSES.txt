@@ -1,7 +1,7 @@
 Third-Party Licenses and Source Availability
 =============================================
 
-Montserrat (Swift application, CLI, daemon, CCowFS, and packaging scripts)
+Montserrat (Swift application, CLI, container mapper, and packaging scripts)
 is licensed under the MIT License (see LICENSE).
 
 Binary distributions of Montserrat (DMG, PKG, and universal tarballs) bundle

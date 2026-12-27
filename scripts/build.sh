@@ -17,7 +17,6 @@ echo "=========================================="
 # 2. Build Engines if missing or missing requested arch slices
 need_engines_build="false"
 if [ ! -x "$HERE/engines/out/bin/fuse2fs" ] || [ ! -x "$HERE/engines/out/bin/ntfs-3g" ] || \
-   [ ! -x "$HERE/engines/out/bin/xfsfuse" ] || [ ! -x "$HERE/engines/out/bin/btrfsfuse" ] || \
    [ ! -x "$HERE/engines/out/bin/montserrat-mapper" ] || \
    [ ! -x "$HERE/engines/out/bin/legacyfs-mount" ] || [ ! -x "$HERE/engines/out/bin/apple-explorer-mount" ] || \
    [ ! -f "$HERE/engines/out/lib/libext2fs.a" ] || [ ! -f "$HERE/engines/out/lib/liblegacyfs.a" ] || \
@@ -36,7 +35,7 @@ else
 fi
 
 if [ "$need_engines_build" = "true" ]; then
-    echo "==> Building Filesystem Engines (fuse2fs, ntfs-3g, xfsfuse, btrfsfuse, montserrat-mapper, and legacyfs)..."
+    echo "==> Building Filesystem Engines (fuse2fs, ntfs-3g, montserrat-mapper, legacyfs, apple-explorer)..."
     (cd "$HERE/engines" && ARCHS="$ARCHS" ./build-engines.sh all)
 else
     echo "==> Engines already compiled in engines/out for ($ARCHS)"
@@ -83,7 +82,6 @@ find_bin() {
 }
 
 if bin="$(find_bin montserrat)"; then cp -p "$bin" "$DIST/bin/montserrat"; fi
-if bin="$(find_bin montserratd)"; then cp -p "$bin" "$DIST/bin/montserratd"; fi
 if bin="$(find_bin MontserratApp)"; then cp -p "$bin" "$DIST/bin/MontserratApp"; fi
 
 if bin="$(find_bin MontserratFSKitExtension)"; then
@@ -96,8 +94,6 @@ fi
 cp -p "$HERE/engines/out/bin/fuse2fs" "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/bin/ntfs-3g" "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/bin/ntfsfix" "$DIST/engines/bin/"
-cp -p "$HERE/engines/out/bin/xfsfuse" "$DIST/engines/bin/"
-cp -p "$HERE/engines/out/bin/btrfsfuse" "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/bin/montserrat-mapper" "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/bin/legacyfs" "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/bin/legacyfs-mount" "$DIST/engines/bin/"
@@ -107,10 +103,6 @@ cp -pP "$HERE/engines/out/bin/fuse-"* "$DIST/engines/bin/"
 cp -p "$HERE/engines/out/sbin/mke2fs" "$DIST/engines/sbin/"
 cp -p "$HERE/engines/out/sbin/e2fsck" "$DIST/engines/sbin/"
 cp -p "$HERE/engines/out/sbin/mkntfs" "$DIST/engines/sbin/"
-cp -p "$HERE/engines/out/sbin/mkxfs" "$DIST/engines/sbin/"
-cp -p "$HERE/engines/out/sbin/xfsck" "$DIST/engines/sbin/"
-cp -p "$HERE/engines/out/sbin/mkbtrfs" "$DIST/engines/sbin/"
-cp -p "$HERE/engines/out/sbin/btrfsck" "$DIST/engines/sbin/"
 cp -p "$HERE/engines/conf/mke2fs.conf" "$DIST/conf/"
 
 echo "=========================================="

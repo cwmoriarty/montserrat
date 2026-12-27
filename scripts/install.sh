@@ -17,4 +17,4 @@ cp -p "$HERE/dist/conf/"* "$PREFIX/share/montserrat/conf/"
 cp -p -R "$HERE/dist/FSKit/"* "$PREFIX/share/montserrat/FSKit/"
 
 echo "Installed successfully to $PREFIX/bin."
-echo "Binaries available: montserrat, montserratd, MontserratApp, MontserratFSKit.appex"
+echo "Binaries available: montserrat, MontserratApp, MontserratFSKit.appex"
