@@ -51,7 +51,12 @@ public final class AppModel: ObservableObject {
     public init() {
         NotificationManager.shared.requestAuthorization()
         SyncManager.shared.start()
-        refresh()
+        Task.detached {
+            _ = EngineRegistry.registerFSKitExtensionIfNeeded()
+            await MainActor.run { [weak self] in
+                self?.refresh()
+            }
+        }
         startWatcher()
         checkForUpdates()
     }
@@ -97,6 +102,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func openFSKitSettings() {
+        _ = EngineRegistry.registerFSKitExtensionIfNeeded()
         if EngineRegistry.openFileSystemExtensionsSettings() {
             return
         }

@@ -453,6 +453,30 @@ public enum EngineRegistry {
         return candidates.first { fm.fileExists(atPath: "\($0)/Contents/MacOS/MontserratFSKit") }
     }
 
+    /// Ensures the bundled `MontserratFSKit.appex` is registered with macOS ExtensionKit (`pluginkit -a`)
+    /// so it immediately appears in System Settings -> Login Items & Extensions -> File System Extensions
+    /// on first launch without requiring manual Terminal commands.
+    @discardableResult
+    public static func registerFSKitExtensionIfNeeded() -> Bool {
+        guard isNativeFSKitRuntimeAvailable(),
+              let bundlePath = findFSKitExtensionBundle() else {
+            return false
+        }
+        let current = inspectFSKitExtensionStatus()
+        let canonicalBundle = URL(fileURLWithPath: bundlePath).resolvingSymlinksInPath().path
+        let canonicalRegistered = current.registeredPath.map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().path
+        }
+        if current.state == .enabled && canonicalRegistered == canonicalBundle {
+            return true
+        }
+        if current.state == .notRegistered || canonicalRegistered != canonicalBundle {
+            let res = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-a", bundlePath], timeout: 5.0)
+            return res?.isSuccess == true
+        }
+        return true
+    }
+
     /// Inspects macOS FSKit registration and enablement state for `com.cwmoriarty.montserrat.fskit`.
     /// Uses Apple's `FSClient` dynamically on macOS 15.4+ (without hard-linking `FSKit.framework`
     /// so binaries preserve macOS 13 deployment compatibility), with `pluginkit` fallback.

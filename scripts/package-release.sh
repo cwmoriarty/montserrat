@@ -296,6 +296,10 @@ if [ -x "$CLI_SRC" ]; then
         ln -sf "$CLI_SRC" "$CLI_DST" 2>/dev/null || true
     fi
 fi
+APPEX="/Applications/Montserrat.app/Contents/Extensions/MontserratFSKit.appex"
+if [ -d "$APPEX" ]; then
+    /usr/bin/pluginkit -a "$APPEX" >/dev/null 2>&1 || true
+fi
 exit 0
 POSTINSTALL
 chmod 755 "$PKG_SCRIPTS/postinstall"
