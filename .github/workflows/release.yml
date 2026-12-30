@@ -33,7 +33,15 @@ jobs:
 
       - name: Install FUSE-T
         run: |
-          brew install --cask macos-fuse-t/homebrew-cask/fuse-t || true
+          for attempt in 1 2 3; do
+            if [ -f /usr/local/include/fuse3/fuse.h ] || [ -f /usr/local/include/fuse/fuse.h ]; then
+              break
+            fi
+            brew tap macos-fuse-t/homebrew-cask || true
+            brew trust macos-fuse-t/cask || true
+            brew install --cask macos-fuse-t/homebrew-cask/fuse-t && break || sleep 5
+          done
+          test -f /usr/local/include/fuse3/fuse.h || test -f /usr/local/include/fuse/fuse.h
 
       - name: Import Optional Developer ID Certificates, FSKit Provisioning Profile, and Notary Credentials
         env:
