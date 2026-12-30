@@ -153,7 +153,9 @@ public enum SuperblockProbe {
 
         func readBytes(offset: UInt64, length: Int) -> Data? {
             guard length > 0 else { return Data() }
-            let end = offset &+ UInt64(length - 1)
+            let span = UInt64(length - 1)
+            guard offset <= UInt64.max - span else { return nil }
+            let end = offset + span
             let pageIdx = offset / pageSize
             if end / pageSize == pageIdx, pages.count < 32 {
                 if let cached = pages[pageIdx] {
@@ -227,6 +229,10 @@ public enum SuperblockProbe {
         if let data = reader.readBytes(offset: 1024, length: 1024), data.count >= 1024 {
             let magic = UInt16(data[56]) | (UInt16(data[57]) << 8)
             if magic == 0xEF53 {
+                let logBlockSize = UInt32(data[24]) | (UInt32(data[25]) << 8) | (UInt32(data[26]) << 16) | (UInt32(data[27]) << 24)
+                guard logBlockSize <= 6 else {
+                    return nil
+                }
                 return parseExtSuperblock(data: data, backupBlock: nil)
             }
         }
@@ -347,6 +353,19 @@ public enum SuperblockProbe {
         let magic = String(data: data.subdata(in: 0..<4), encoding: .ascii)
         guard magic == "XFSB" else { return nil }
 
+        let blockSize = (UInt32(data[4]) << 24) | (UInt32(data[5]) << 16) | (UInt32(data[6]) << 8) | UInt32(data[7])
+        let sectSize = (UInt16(data[102]) << 8) | UInt16(data[103])
+        if blockSize != 0 {
+            guard blockSize >= 512, blockSize <= 65536, (blockSize & (blockSize - 1)) == 0 else {
+                return nil
+            }
+        }
+        if sectSize != 0 {
+            guard sectSize >= 512, sectSize <= 32768, (sectSize & (sectSize - 1)) == 0 else {
+                return nil
+            }
+        }
+
         // UUID: 16 bytes at offset 32
         let uuidData = data.subdata(in: 32..<48)
         let uuidString = formatUUID(uuidData)
@@ -422,14 +441,37 @@ public enum SuperblockProbe {
             return nil
         }
 
-        // Check NTFS: offset 3 has "NTFS    "
+        // Check NTFS: offset 3 has "NTFS    " and valid BPB sector/cluster geometry
         if let oem = String(data: data.subdata(in: 3..<11), encoding: .ascii), oem.hasPrefix("NTFS") {
-            return ProbeResult(fileSystem: .ntfs, state: .clean)
+            let bytesPerSector = UInt16(data[11]) | (UInt16(data[12]) << 8)
+            let sectorsPerCluster = data[13]
+            if bytesPerSector >= 512 && bytesPerSector <= 4096 &&
+               (bytesPerSector & (bytesPerSector - 1)) == 0 &&
+               sectorsPerCluster > 0 {
+                return ProbeResult(fileSystem: .ntfs, state: .clean)
+            }
         }
 
-        // Check ExFAT: offset 3 has "EXFAT   "
+        // Check ExFAT: offset 3 has "EXFAT   " and valid boot signature 0x55AA
         if let oem = String(data: data.subdata(in: 3..<11), encoding: .ascii), oem.hasPrefix("EXFAT") {
-            return ProbeResult(fileSystem: .exfat, state: .clean)
+            if data[510] == 0x55 && data[511] == 0xAA {
+                return ProbeResult(fileSystem: .exfat, state: .clean)
+            }
+        }
+
+        // Check FAT32 / FAT16 BPB with boot signature 0x55AA
+        if data[510] == 0x55 && data[511] == 0xAA {
+            let bytesPerSector = UInt16(data[11]) | (UInt16(data[12]) << 8)
+            if bytesPerSector >= 512 && bytesPerSector <= 4096 && (bytesPerSector & (bytesPerSector - 1)) == 0 {
+                if let fat32Type = String(data: data.subdata(in: 82..<90), encoding: .ascii), fat32Type.hasPrefix("FAT32") {
+                    let label = extractString(from: data.subdata(in: 71..<82))
+                    return ProbeResult(fileSystem: .fat32, state: .clean, label: (label.isEmpty || label == "NO NAME") ? nil : label)
+                }
+                if let fat16Type = String(data: data.subdata(in: 54..<62), encoding: .ascii), fat16Type.hasPrefix("FAT16") {
+                    let label = extractString(from: data.subdata(in: 43..<54))
+                    return ProbeResult(fileSystem: .fat16, state: .clean, label: (label.isEmpty || label == "NO NAME") ? nil : label)
+                }
+            }
         }
 
         return nil

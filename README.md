@@ -34,7 +34,7 @@ Mount, read, write, check, and format Linux and Windows NTFS drives on macOS 13+
 3. **Plug in your drive:** It appears in Finder under `/Volumes/<Label>`. Always use **Eject** before unplugging.
 
 > [!NOTE]
-> On macOS 15.4+, Montserrat uses Apple's built-in **FSKit** (`MontserratFSKit.appex`) for ext2/3/4 and read-only Linux/Apple filesystems with no FUSE-T or root daemon required. On macOS 13–15.3—or for NTFS, encrypted containers, multi-disk pools, and `.sparsebundle` mounts—install [FUSE-T](https://www.fuse-t.org/): `brew install --cask macos-fuse-t/homebrew-cask/fuse-t` (free for non-commercial use).
+> On macOS 15.4+, Montserrat uses Apple's built-in **FSKit** (`MontserratFSKit.appex` inside `Contents/Extensions/`) for ext2/3/4 and read-only Linux/Apple filesystems with no FUSE-T or root daemon required. After moving `Montserrat.app` to `/Applications`, enable **Montserrat File System** once in **System Settings → General → Login Items & Extensions → File System Extensions** (or click **Open Settings** in Montserrat Setup). On macOS 13–15.3—or for NTFS, encrypted containers, multi-disk pools, and `.sparsebundle` mounts—install [FUSE-T](https://www.fuse-t.org/): `brew install --cask macos-fuse-t/homebrew-cask/fuse-t` (free for non-commercial use).
 
 ## What Montserrat Opens
 
@@ -99,7 +99,8 @@ sudo montserrat recover /dev/disk4s1
 # Remove a legacy v1.x montserratd LaunchDaemon after upgrading to v2.0
 sudo montserrat cleanup-daemon
 
-# Check installed engines
+# Check system readiness (FSKit, FUSE-T, engines, CLI, legacy daemon)
+montserrat doctor
 montserrat engines
 ```
 

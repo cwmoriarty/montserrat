@@ -308,6 +308,7 @@ int ext4_bridge_statfs(ext4_context_t *ctx, uint64_t *total_bytes, uint64_t *fre
     if (!ctx || !ctx->fs) return -EINVAL;
 
     pthread_mutex_lock(&ctx->lock);
+    flush_cached_write_file_locked(ctx, 0);
     uint32_t bsize = ctx->fs->blocksize;
     uint64_t total_blocks = ext2fs_blocks_count(ctx->fs->super);
     uint64_t free_blocks = ext2fs_free_blocks_count(ctx->fs->super);
@@ -489,6 +490,7 @@ struct readdir_context {
 
 static int readdir_iterator(ext2_ino_t dir, int entry, struct ext2_dir_entry *dirent,
                             int offset, int blocksize, char *buf, void *data) {
+    (void)dir; (void)entry; (void)offset; (void)blocksize; (void)buf;
     struct readdir_context *rctx = (struct readdir_context *)data;
     if (!dirent || dirent->inode == 0) return 0;
 
@@ -739,6 +741,7 @@ int ext4_bridge_symlink(ext4_context_t *ctx, uint64_t parent_ino, const char *na
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    close_cached_write_file_locked(ctx);
     errcode_t err = ext2fs_symlink(ctx->fs, (ext2_ino_t)parent_ino, 0, name, target);
     if (err) {
         pthread_mutex_unlock(&ctx->lock);
@@ -764,6 +767,7 @@ int ext4_bridge_link(ext4_context_t *ctx, uint64_t target_ino, uint64_t parent_i
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    close_cached_write_file_locked(ctx);
     struct ext2_inode inode;
     errcode_t err = ext2fs_read_inode(ctx->fs, (ext2_ino_t)target_ino, &inode);
     if (err) {
@@ -938,6 +942,7 @@ int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    close_cached_write_file_locked(ctx);
     ext2_ino_t existing = 0;
     if (ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &existing) == 0) {
         pthread_mutex_unlock(&ctx->lock);
@@ -984,6 +989,7 @@ int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    close_cached_write_file_locked(ctx);
     ext2_ino_t existing = 0;
     if (ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &existing) == 0) {
         pthread_mutex_unlock(&ctx->lock);
@@ -1057,4 +1063,190 @@ int ext4_bridge_unlink(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
     ext2fs_flush2(ctx->fs, 0);
     pthread_mutex_unlock(&ctx->lock);
     return 0;
+}
+
+#ifdef ENOATTR
+#define EXT4_ENOATTR ENOATTR
+#else
+#define EXT4_ENOATTR ENODATA
+#endif
+
+static int format_ext4_xattr_key(const char *mac_name, char *out_key, size_t cap) {
+    if (!mac_name || mac_name[0] == '\0' || !out_key || cap < 8) return -EINVAL;
+    if (strncmp(mac_name, "user.", 5) == 0 ||
+        strncmp(mac_name, "security.", 9) == 0 ||
+        strncmp(mac_name, "trusted.", 8) == 0 ||
+        strncmp(mac_name, "system.", 7) == 0) {
+        int n = snprintf(out_key, cap, "%s", mac_name);
+        return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+    }
+    int n = snprintf(out_key, cap, "user.%s", mac_name);
+    return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+}
+
+int ext4_bridge_getxattr(ext4_context_t *ctx, uint64_t ino, const char *name, void *buf, size_t buflen, size_t *out_len) {
+    if (!ctx || !ctx->fs || !name || !out_len) return -EINVAL;
+    char key[512];
+    int krc = format_ext4_xattr_key(name, key, sizeof(key));
+    if (krc != 0) return krc;
+
+    pthread_mutex_lock(&ctx->lock);
+    flush_cached_write_file_locked(ctx, ino);
+
+    struct ext2_xattr_handle *xh = NULL;
+    errcode_t err = ext2fs_xattrs_open(ctx->fs, (ext2_ino_t)ino, &xh);
+    if (err || !xh) {
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+    err = ext2fs_xattrs_read(xh);
+    if (err) {
+        ext2fs_xattrs_close(&xh);
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+
+    void *val = NULL;
+    size_t vlen = 0;
+    err = ext2fs_xattr_get(xh, key, &val, &vlen);
+    ext2fs_xattrs_close(&xh);
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (err == EXT2_ET_EA_KEY_NOT_FOUND) {
+        return -EXT4_ENOATTR;
+    }
+    if (err) {
+        if (val) ext2fs_free_mem(&val);
+        return -EIO;
+    }
+
+    *out_len = vlen;
+    int rc = 0;
+    if (buf != NULL && buflen > 0) {
+        if (vlen > buflen) {
+            rc = -ERANGE;
+        } else if (vlen > 0 && val) {
+            memcpy(buf, val, vlen);
+        }
+    } else if (vlen > 0 && buf != NULL) {
+        rc = -ERANGE;
+    }
+
+    if (val) ext2fs_free_mem(&val);
+    return rc;
+}
+
+int ext4_bridge_setxattr(ext4_context_t *ctx, uint64_t ino, const char *name, const void *value, size_t value_len, int policy) {
+    if (!ctx || !ctx->fs || !name) return -EINVAL;
+    if (ctx->read_only) return -EROFS;
+    if (policy != 3 && value == NULL && value_len > 0) return -EINVAL;
+
+    char key[512];
+    int krc = format_ext4_xattr_key(name, key, sizeof(key));
+    if (krc != 0) return krc;
+
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->cached_write_file && ctx->cached_write_ino == (ext2_ino_t)ino) {
+        close_cached_write_file_locked(ctx);
+    }
+
+    struct ext2_xattr_handle *xh = NULL;
+    errcode_t err = ext2fs_xattrs_open(ctx->fs, (ext2_ino_t)ino, &xh);
+    if (err || !xh) {
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+    err = ext2fs_xattrs_read(xh);
+    if (err) {
+        ext2fs_xattrs_close(&xh);
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+
+    void *existing = NULL;
+    size_t existing_len = 0;
+    int exists = (ext2fs_xattr_get(xh, key, &existing, &existing_len) == 0);
+    if (existing) ext2fs_free_mem(&existing);
+
+    if (policy == 1 && exists) {
+        ext2fs_xattrs_close(&xh);
+        pthread_mutex_unlock(&ctx->lock);
+        return -EEXIST;
+    }
+    if ((policy == 2 || policy == 3) && !exists) {
+        ext2fs_xattrs_close(&xh);
+        pthread_mutex_unlock(&ctx->lock);
+        return -EXT4_ENOATTR;
+    }
+
+    if (policy == 3) {
+        err = ext2fs_xattr_remove(xh, key);
+    } else {
+        static const uint8_t empty_byte = 0;
+        err = ext2fs_xattr_set(xh, key, value ? value : &empty_byte, value_len);
+    }
+
+    int rc = 0;
+    if (err == EXT2_ET_EA_NO_SPACE || err == ENOSPC) {
+        rc = -ENOSPC;
+    } else if (err == EXT2_ET_EA_BAD_NAME_LEN || err == EXT2_ET_EA_BAD_VALUE_SIZE) {
+        rc = -EINVAL;
+    } else if (err) {
+        rc = -EIO;
+    } else {
+        err = ext2fs_xattrs_write(xh);
+        if (err == EXT2_ET_EA_NO_SPACE || err == ENOSPC) {
+            rc = -ENOSPC;
+        } else if (err) {
+            rc = -EIO;
+        } else {
+            ext2fs_flush2(ctx->fs, 0);
+        }
+    }
+
+    ext2fs_xattrs_close(&xh);
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
+struct xattr_iter_ctx {
+    ext4_xattr_cb_fn cb;
+    void *user_ctx;
+};
+
+static int xattr_iter_trampoline(char *name, char *value, size_t value_len, void *data) {
+    (void)value;
+    (void)value_len;
+    struct xattr_iter_ctx *ictx = (struct xattr_iter_ctx *)data;
+    if (!name || !ictx || !ictx->cb) return 0;
+    const char *exposed = (strncmp(name, "user.", 5) == 0) ? (name + 5) : name;
+    if (exposed[0] == '\0') return 0;
+    return ictx->cb(ictx->user_ctx, exposed) ? 0 : XATTR_ABORT;
+}
+
+int ext4_bridge_listxattr(ext4_context_t *ctx, uint64_t ino, ext4_xattr_cb_fn cb, void *user_ctx) {
+    if (!ctx || !ctx->fs || !cb) return -EINVAL;
+
+    pthread_mutex_lock(&ctx->lock);
+    flush_cached_write_file_locked(ctx, ino);
+
+    struct ext2_xattr_handle *xh = NULL;
+    errcode_t err = ext2fs_xattrs_open(ctx->fs, (ext2_ino_t)ino, &xh);
+    if (err || !xh) {
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+    err = ext2fs_xattrs_read(xh);
+    if (err) {
+        ext2fs_xattrs_close(&xh);
+        pthread_mutex_unlock(&ctx->lock);
+        return -EIO;
+    }
+
+    struct xattr_iter_ctx ictx = { .cb = cb, .user_ctx = user_ctx };
+    err = ext2fs_xattrs_iterate(xh, xattr_iter_trampoline, &ictx);
+    ext2fs_xattrs_close(&xh);
+    pthread_mutex_unlock(&ctx->lock);
+
+    return (err && err != XATTR_ABORT) ? -EIO : 0;
 }

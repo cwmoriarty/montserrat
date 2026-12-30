@@ -112,5 +112,16 @@ echo "    Safety policy correctly rejected operations on /dev/disk0 and /dev/dis
 
 echo "==> Step 10: Reconciling active mounts and teardown..."
 /usr/sbin/diskutil unmountDisk force "$DEV_NODE" >/dev/null 2>&1 || true
-hdiutil detach "$DEV_NODE" -force >/dev/null
+DETACHED="false"
+for _attempt in 1 2 3 4 5; do
+    if hdiutil detach "$DEV_NODE" -force >/dev/null 2>&1; then
+        DETACHED="true"
+        break
+    fi
+    sleep 1
+done
+if [ "$DETACHED" != "true" ]; then
+    echo "Error: failed to detach $DEV_NODE after retries" >&2
+    exit 1
+fi
 DEV_NODE=""

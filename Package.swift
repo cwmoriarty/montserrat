@@ -138,7 +138,8 @@ let package = Package(
             dependencies: ["MontserratFSKit"],
             path: "Sources/MontserratFSKitExtension",
             linkerSettings: [
-                .linkedFramework("Foundation")
+                .linkedFramework("Foundation"),
+                .linkedFramework("ExtensionFoundation")
             ]
         ),
         .testTarget(

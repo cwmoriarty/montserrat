@@ -1,15 +1,26 @@
 import Foundation
 import MontserratFSKit
 
-#if canImport(FSKit)
+#if canImport(FSKit) && canImport(ExtensionFoundation)
 import FSKit
+import ExtensionFoundation
 
-@_silgen_name("NSExtensionMain")
-@discardableResult
-func NSExtensionMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+@available(macOS 15.4, *)
+struct MontserratUnaryFSExtension: UnaryFileSystemExtension {
+    let fileSystem = Ext4FSUnaryFileSystem()
+
+    init() {}
+}
 
 if #available(macOS 15.4, *) {
-    _ = NSExtensionMain(CommandLine.argc, CommandLine.unsafeArgv)
+    do {
+        try MainActor.assumeIsolated {
+            try MontserratUnaryFSExtension.main()
+        }
+    } catch {
+        fputs("MontserratFSKitExtension failed to start: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 } else {
     fputs("FSKit requires macOS 15.4 or later.\n", stderr)
     exit(1)

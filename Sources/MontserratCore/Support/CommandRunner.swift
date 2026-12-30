@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public struct CommandResult: Sendable {
     public let exitCode: Int32
@@ -19,7 +22,8 @@ public enum CommandRunner {
         _ executable: String,
         arguments: [String] = [],
         environment: [String: String]? = nil,
-        workingDirectory: URL? = nil
+        workingDirectory: URL? = nil,
+        timeout: TimeInterval? = nil
     ) throws -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -51,22 +55,45 @@ public enum CommandRunner {
         }
         let outBox = DataBox()
         let errBox = DataBox()
-        let group = DispatchGroup()
+        let ioGroup = DispatchGroup()
 
-        group.enter()
+        ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+            ioGroup.leave()
         }
 
-        group.enter()
+        ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+            ioGroup.leave()
         }
 
-        group.wait()
-        process.waitUntilExit()
+        if let timeout, timeout > 0 {
+            let exitSemaphore = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in
+                exitSemaphore.signal()
+            }
+            let waitResult = exitSemaphore.wait(timeout: .now() + timeout)
+            if waitResult == .timedOut {
+                let pid = process.processIdentifier
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + 1.0) == .timedOut, process.isRunning, pid > 1 {
+                        #if canImport(Darwin)
+                        kill(pid, SIGKILL)
+                        #endif
+                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                    }
+                }
+                _ = ioGroup.wait(timeout: .now() + 1.0)
+                throw MontserratError.timeout("\(URL(fileURLWithPath: executable).lastPathComponent) exceeded \(Int(ceil(timeout)))s")
+            }
+            _ = ioGroup.wait(timeout: .now() + 2.0)
+        } else {
+            ioGroup.wait()
+            process.waitUntilExit()
+        }
 
         let outString = String(data: outBox.data, encoding: .utf8) ?? ""
         let errString = String(data: errBox.data, encoding: .utf8) ?? ""
@@ -78,7 +105,7 @@ public enum CommandRunner {
         )
     }
 
-    public static func runShell(_ command: String) throws -> CommandResult {
-        return try run("/bin/bash", arguments: ["-c", command])
+    public static func runShell(_ command: String, timeout: TimeInterval? = nil) throws -> CommandResult {
+        return try run("/bin/bash", arguments: ["-c", command], timeout: timeout)
     }
 }

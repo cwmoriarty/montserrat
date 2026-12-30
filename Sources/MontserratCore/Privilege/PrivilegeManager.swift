@@ -36,7 +36,7 @@ public enum PrivilegeManager {
         if fm.fileExists(atPath: legacyDaemonPlistPath) || fm.fileExists(atPath: legacySupportDir) {
             return true
         }
-        if let res = try? CommandRunner.run("/bin/launchctl", arguments: ["print", "system/\(legacyDaemonPlistLabel)"]),
+        if let res = try? CommandRunner.run("/bin/launchctl", arguments: ["print", "system/\(legacyDaemonPlistLabel)"], timeout: 5.0),
            res.isSuccess {
             return true
         }

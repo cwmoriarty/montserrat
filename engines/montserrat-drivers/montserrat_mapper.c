@@ -127,6 +127,10 @@ static int mp_read(const char *path, char *buf, size_t size, off_t offset, struc
         int rc = cowfs_lvm_lv_pread(g_map.lvm_lv_ctx, uoff, size, buf);
         ret = (rc < 0) ? rc : (int)size;
     } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
+        if (g_map.lvm_offset > UINT64_MAX - uoff || size > UINT64_MAX - (g_map.lvm_offset + uoff)) {
+            pthread_rwlock_unlock(&g_map.state_lock);
+            return -EIO;
+        }
         size_t done = 0;
         ret = 0;
         while (done < size) {
@@ -175,6 +179,10 @@ static int mp_write(const char *path, const char *buf, size_t size, off_t offset
         int rc = cowfs_lvm_lv_pwrite(g_map.lvm_lv_ctx, uoff, size, buf);
         ret = (rc < 0) ? rc : (int)size;
     } else if (g_map.mode == MAP_MODE_LVM && g_map.lvm_fd >= 0) {
+        if (g_map.lvm_offset > UINT64_MAX - uoff || size > UINT64_MAX - (g_map.lvm_offset + uoff)) {
+            pthread_rwlock_unlock(&g_map.state_lock);
+            return -EIO;
+        }
         size_t done = 0;
         ret = 0;
         while (done < size) {
@@ -322,7 +330,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--gid") == 0 && i + 1 < argc) {
             g_map.gid = (gid_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("montserrat-mapper 2.0.0\n");
+            printf("montserrat-mapper 2.1.0\n");
             return 0;
         } else if (a[0] != '-') {
             if (pos_count < 32U) pos_args[pos_count++] = a;

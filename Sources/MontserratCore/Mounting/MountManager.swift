@@ -18,6 +18,19 @@ public final class MountManager: @unchecked Sendable {
     private let registryLock = NSLock()
     private let fskitRegistrationLock = NSLock()
     private var registeredFSKitAppexPath: String?
+    private let targetLocksGuard = NSLock()
+    private var targetLocks: [String: NSLock] = [:]
+
+    private func lockForTarget(_ key: String) -> NSLock {
+        targetLocksGuard.lock()
+        defer { targetLocksGuard.unlock() }
+        if let existing = targetLocks[key] {
+            return existing
+        }
+        let created = NSLock()
+        targetLocks[key] = created
+        return created
+    }
 
     public init(stateDir: URL? = nil, additionalReadOnlyStateDirs: [URL]? = nil) {
         if let dir = stateDir {
@@ -217,6 +230,11 @@ public final class MountManager: @unchecked Sendable {
 
     // MARK: - Mount
     public func mount(_ request: MountRequest) throws -> MountRecord {
+        let targetDevices = Self.resolveTargetDevices(target: request.target, extraDevices: request.extraDevices)
+        let lockKey = targetDevices.first ?? DiskProbe.normalizeTargetPath(request.target)
+        let targetLock = lockForTarget(lockKey)
+        targetLock.lock()
+        defer { targetLock.unlock() }
         return try performMount(request, appendToLog: false)
     }
 
@@ -248,6 +266,16 @@ public final class MountManager: @unchecked Sendable {
         // 2. Superblock probing and filesystem support check
         let probeResult = SuperblockProbe.probe(path: targetPath)
         let fsKind = probeResult?.fileSystem ?? volInfo?.fileSystem.kind ?? .unknown
+        if fsKind.isGuidedContainer {
+            let action: String
+            switch fsKind {
+            case .luks1, .luks2: action = "Unlock it with 'montserrat luks unlock' or the Unlock button"
+            case .lvm2: action = "Activate it with 'montserrat lvm activate' or the Activate VG button"
+            case .linuxRaid: action = "Assemble it with 'montserrat raid assemble' or the Assemble RAID button"
+            default: action = "Open it using the container tools"
+            }
+            throw MontserratError.mountFailed(targetPath, details: "This partition is a \(fsKind.displayName) container. \(action).")
+        }
         guard fsKind.isMountableByMontserrat else {
             throw MontserratError.unsupportedFileSystem(fsKind.displayName)
         }
@@ -267,13 +295,13 @@ public final class MountManager: @unchecked Sendable {
                 if repairResult?.success != true {
                     var roReq = request
                     roReq.readOnly = true
-                    return try mount(roReq)
+                    return try performMount(roReq, appendToLog: appendToLog)
                 }
             } else {
                 // Default safe behavior on unclean volumes: mount read-only without modifying disk
                 var roReq = request
                 roReq.readOnly = true
-                return try mount(roReq)
+                return try performMount(roReq, appendToLog: appendToLog)
             }
         }
 
@@ -589,8 +617,8 @@ public final class MountManager: @unchecked Sendable {
             }
             fskitRegistrationLock.unlock()
             if needsRegistration {
-                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-a", appexPath])
-                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", "com.cwmoriarty.montserrat.fskit"])
+                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-a", appexPath], timeout: 5.0)
+                _ = try? CommandRunner.run("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", EngineRegistry.fskitExtensionBundleID], timeout: 5.0)
             }
         } else if !requireSuccess {
             return nil
@@ -603,7 +631,7 @@ public final class MountManager: @unchecked Sendable {
         // that module short name so fskitd dispatches to MontserratFSKit, whose probeResource()
         // then detects the actual personality (ext2/ext3/ext4/XFS/Btrfs/F2FS/OpenZFS/Bcachefs/HFS+/LegacyFS).
         let fstype = "ext4"
-        let mountRes = try? CommandRunner.run("/sbin/mount", arguments: ["-F", "-t", fstype, "-o", modeOpt, devNode, resolvedMountPath])
+        let mountRes = try? CommandRunner.run("/sbin/mount", arguments: ["-F", "-t", fstype, "-o", modeOpt, devNode, resolvedMountPath], timeout: 15.0)
 
         if mountRes?.isSuccess == true && MountTable.isMountPoint(resolvedMountPath) {
             SyncManager.shared.start()
@@ -659,12 +687,12 @@ public final class MountManager: @unchecked Sendable {
         if force { unmountArgs.append("force") }
         unmountArgs.append(mountPoint)
 
-        let result = try CommandRunner.run("/usr/sbin/diskutil", arguments: unmountArgs)
+        let result = try CommandRunner.run("/usr/sbin/diskutil", arguments: unmountArgs, timeout: max(timeout, 25.0))
         if !result.isSuccess {
             var umountArgs: [String] = []
             if force { umountArgs.append("-f") }
             umountArgs.append(mountPoint)
-            let fallbackResult = try CommandRunner.run("/sbin/umount", arguments: umountArgs)
+            let fallbackResult = try CommandRunner.run("/sbin/umount", arguments: umountArgs, timeout: max(timeout, 25.0))
             guard fallbackResult.isSuccess else {
                 let details = [
                     result.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -711,7 +739,7 @@ public final class MountManager: @unchecked Sendable {
             try? unmount(target: rec.mountPoint)
         }
 
-        let result = try CommandRunner.run("/usr/sbin/diskutil", arguments: ["eject", wholeDiskBsd])
+        let result = try CommandRunner.run("/usr/sbin/diskutil", arguments: ["eject", wholeDiskBsd], timeout: 30.0)
         guard result.isSuccess else {
             throw MontserratError.commandFailed("diskutil eject", exitCode: result.exitCode, output: result.stderr)
         }
@@ -730,7 +758,7 @@ public final class MountManager: @unchecked Sendable {
             terminateEngineProcessIfVerified(rec)
 
             // 2. Force system unmount to release VFS node
-            _ = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", rec.mountPoint])
+            _ = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", rec.mountPoint], timeout: 10.0)
 
             // 3. Remove mount point directory if empty and unmounted
             if rec.createdMountPoint && !MountTable.isMountPoint(rec.mountPoint) {
@@ -861,7 +889,7 @@ public final class MountManager: @unchecked Sendable {
         let noLog = fseventsDir.appendingPathComponent("no_log")
         FileManager.default.createFile(atPath: noLog.path, contents: nil)
 
-        _ = try? CommandRunner.run("/usr/bin/mdutil", arguments: ["-i", "off", mountURL.path])
+        _ = try? CommandRunner.run("/usr/bin/mdutil", arguments: ["-i", "off", mountURL.path], timeout: 5.0)
     }
 
     public static func isOnNetworkShare(path: String) -> Bool {

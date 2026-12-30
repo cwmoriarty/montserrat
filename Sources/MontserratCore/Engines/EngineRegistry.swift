@@ -387,18 +387,56 @@ public enum EngineRegistry {
         return false
     }
 
-    /// Discovers the packaged `MontserratFSKit.appex` extension bundle for registration with `pluginkit`.
+    public enum FSKitExtensionState: String, Codable, Sendable {
+        case unsupportedOS
+        case missingBundle
+        case notRegistered
+        case registeredNeedsApproval
+        case disabled
+        case enabled
+    }
+
+    public struct FSKitExtensionStatus: Codable, Sendable {
+        public let osSupported: Bool
+        public let state: FSKitExtensionState
+        public let bundlePath: String?
+        public let registeredPath: String?
+        public let summary: String
+
+        public init(
+            osSupported: Bool,
+            state: FSKitExtensionState,
+            bundlePath: String?,
+            registeredPath: String?,
+            summary: String
+        ) {
+            self.osSupported = osSupported
+            self.state = state
+            self.bundlePath = bundlePath
+            self.registeredPath = registeredPath
+            self.summary = summary
+        }
+    }
+
+    public static let fskitExtensionBundleID = "com.cwmoriarty.montserrat.fskit"
+
+    /// Discovers the packaged `MontserratFSKit.appex` extension bundle in ExtensionKit (`Contents/Extensions`)
+    /// or legacy fallback locations.
     public static func findFSKitExtensionBundle() -> String? {
         var candidates: [String] = []
+        let bundleURL = Bundle.main.bundleURL
+        candidates.append(bundleURL.appendingPathComponent("Contents/Extensions/MontserratFSKit.appex").path)
         if let bundlePlugIns = Bundle.main.builtInPlugInsPath {
             candidates.append("\(bundlePlugIns)/MontserratFSKit.appex")
         }
         if let execDir = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().path {
+            candidates.append("\(execDir)/../Extensions/MontserratFSKit.appex")
             candidates.append("\(execDir)/../PlugIns/MontserratFSKit.appex")
             candidates.append("\(execDir)/../FSKit/MontserratFSKit.appex")
             candidates.append("\(execDir)/../share/montserrat/FSKit/MontserratFSKit.appex")
         }
         candidates.append(contentsOf: [
+            "/Applications/Montserrat.app/Contents/Extensions/MontserratFSKit.appex",
             "/Applications/Montserrat.app/Contents/PlugIns/MontserratFSKit.appex",
             "/opt/homebrew/opt/montserrat/FSKit/MontserratFSKit.appex",
             "/opt/homebrew/opt/montserrat/share/montserrat/FSKit/MontserratFSKit.appex",
@@ -408,9 +446,177 @@ public enum EngineRegistry {
         ])
         if geteuid() != 0 {
             let cwd = FileManager.default.currentDirectoryPath
+            candidates.append("\(cwd)/dist/release/Montserrat.app/Contents/Extensions/MontserratFSKit.appex")
             candidates.append("\(cwd)/dist/FSKit/MontserratFSKit.appex")
         }
         let fm = FileManager.default
         return candidates.first { fm.fileExists(atPath: "\($0)/Contents/MacOS/MontserratFSKit") }
     }
+
+    /// Inspects macOS FSKit registration and enablement state for `com.cwmoriarty.montserrat.fskit`.
+    /// Uses Apple's `FSClient` dynamically on macOS 15.4+ (without hard-linking `FSKit.framework`
+    /// so binaries preserve macOS 13 deployment compatibility), with `pluginkit` fallback.
+    public static func inspectFSKitExtensionStatus() -> FSKitExtensionStatus {
+        guard isNativeFSKitRuntimeAvailable() else {
+            return FSKitExtensionStatus(
+                osSupported: false,
+                state: .unsupportedOS,
+                bundlePath: nil,
+                registeredPath: nil,
+                summary: "macOS 15.4 or later is required for native FSKit."
+            )
+        }
+
+        let bundlePath = findFSKitExtensionBundle()
+
+        // 1. Authoritative check via FSKit's FSClient (queries fskitd directly for real System Settings enablement).
+        if let fsClientResult = queryFSClientModule(bundleID: fskitExtensionBundleID) {
+            switch fsClientResult {
+            case .found(let urlPath, let isEnabled):
+                return FSKitExtensionStatus(
+                    osSupported: true,
+                    state: isEnabled ? .enabled : .registeredNeedsApproval,
+                    bundlePath: bundlePath,
+                    registeredPath: urlPath,
+                    summary: isEnabled
+                        ? "Native Apple FSKit extension is enabled."
+                        : "FSKit extension is registered; enable Montserrat File System in System Settings -> Login Items & Extensions -> File System Extensions."
+                )
+            case .notInstalled:
+                return FSKitExtensionStatus(
+                    osSupported: true,
+                    state: bundlePath == nil ? .missingBundle : .notRegistered,
+                    bundlePath: bundlePath,
+                    registeredPath: nil,
+                    summary: bundlePath == nil
+                        ? "MontserratFSKit.appex bundle not found."
+                        : "Extension bundled but not registered with FSKit yet."
+                )
+            }
+        }
+
+        // 2. Fallback to pluginkit discovery if FSClient XPC is unavailable (e.g. headless CI session).
+        guard let res = try? CommandRunner.run(
+            "/usr/bin/pluginkit",
+            arguments: ["-m", "-v", "-A", "-D", "-i", fskitExtensionBundleID],
+            timeout: 5.0
+        ) else {
+            return FSKitExtensionStatus(
+                osSupported: true,
+                state: bundlePath == nil ? .missingBundle : .notRegistered,
+                bundlePath: bundlePath,
+                registeredPath: nil,
+                summary: "Unable to query ExtensionKit via pluginkit."
+            )
+        }
+
+        let lines = res.stdout.components(separatedBy: .newlines)
+        guard let matchLine = lines.first(where: { $0.contains(fskitExtensionBundleID) }) else {
+            return FSKitExtensionStatus(
+                osSupported: true,
+                state: bundlePath == nil ? .missingBundle : .notRegistered,
+                bundlePath: bundlePath,
+                registeredPath: nil,
+                summary: bundlePath == nil
+                    ? "MontserratFSKit.appex bundle not found."
+                    : "Extension bundled but not registered with ExtensionKit yet."
+            )
+        }
+
+        let registeredPath = matchLine.components(separatedBy: "\t").last?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixChar = matchLine.first
+        if prefixChar == "-" {
+            return FSKitExtensionStatus(
+                osSupported: true,
+                state: .disabled,
+                bundlePath: bundlePath,
+                registeredPath: registeredPath,
+                summary: "FSKit extension is disabled in System Settings."
+            )
+        }
+        return FSKitExtensionStatus(
+            osSupported: true,
+            state: .registeredNeedsApproval,
+            bundlePath: bundlePath,
+            registeredPath: registeredPath,
+            summary: "FSKit extension is registered; enable Montserrat File System in System Settings -> Login Items & Extensions -> File System Extensions."
+        )
+    }
+
+    /// Opens the macOS File System Extensions pane in System Settings using `FSClient` when available.
+    @discardableResult
+    public static func openFileSystemExtensionsSettings() -> Bool {
+        #if canImport(ObjectiveC)
+        guard isNativeFSKitRuntimeAvailable(),
+              let client = loadDynamicFSClient() else {
+            return false
+        }
+        let openSel = NSSelectorFromString("openFileSystemExtensionsSettings")
+        guard client.responds(to: openSel) else { return false }
+        typealias OpenIMP = @convention(c) (AnyObject, Selector) -> ObjCBool
+        guard let method = class_getInstanceMethod(object_getClass(client), openSel) else { return false }
+        let imp = unsafeBitCast(method_getImplementation(method), to: OpenIMP.self)
+        return imp(client, openSel).boolValue
+        #else
+        return false
+        #endif
+    }
+
+    private enum FSClientLookupResult {
+        case found(path: String?, enabled: Bool)
+        case notInstalled
+    }
+
+    #if canImport(ObjectiveC)
+    private static func loadDynamicFSClient() -> NSObject? {
+        if NSClassFromString("FSClient") == nil {
+            _ = Bundle(path: "/System/Library/Frameworks/FSKit.framework")?.load()
+        }
+        guard let cls = NSClassFromString("FSClient") as? NSObject.Type else { return nil }
+        let sharedSel = NSSelectorFromString("sharedInstance")
+        guard cls.responds(to: sharedSel),
+              let unmanaged = cls.perform(sharedSel) else {
+            return nil
+        }
+        return unmanaged.takeUnretainedValue() as? NSObject
+    }
+
+    private static func queryFSClientModule(bundleID: String) -> FSClientLookupResult? {
+        guard let client = loadDynamicFSClient() else { return nil }
+        let fetchSel = NSSelectorFromString("fetchInstalledExtensionsWithCompletionHandler:")
+        guard client.responds(to: fetchSel),
+              let method = class_getInstanceMethod(object_getClass(client), fetchSel) else {
+            return nil
+        }
+
+        final class Box: @unchecked Sendable {
+            var result: FSClientLookupResult?
+        }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+
+        let completion: @convention(block) (NSArray?, NSError?) -> Void = { modules, error in
+            defer { sem.signal() }
+            guard error == nil, let modules else { return }
+            for obj in modules {
+                guard let mod = obj as? NSObject else { continue }
+                guard let bid = mod.value(forKey: "bundleIdentifier") as? String, bid == bundleID else { continue }
+                let url = mod.value(forKey: "url") as? URL
+                let enabled = (mod.value(forKey: "enabled") as? Bool) ?? false
+                box.result = .found(path: url?.path, enabled: enabled)
+                return
+            }
+            box.result = .notInstalled
+        }
+
+        typealias FetchIMP = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: FetchIMP.self)
+        imp(client, fetchSel, completion as AnyObject)
+
+        guard sem.wait(timeout: .now() + 3.0) == .success else { return nil }
+        return box.result
+    }
+    #else
+    private static func queryFSClientModule(bundleID: String) -> FSClientLookupResult? { nil }
+    #endif
 }

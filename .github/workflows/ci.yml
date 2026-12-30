@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   generate-linux-images:
     name: Generate Real Linux Disk Images
@@ -107,6 +111,8 @@ jobs:
       - name: Package Distributable Artifacts (DMG and PKG)
         run: |
           ./scripts/package-release.sh
+          test -x dist/release/Montserrat.app/Contents/Extensions/MontserratFSKit.appex/Contents/MacOS/MontserratFSKit
+          otool -L dist/release/Montserrat.app/Contents/Extensions/MontserratFSKit.appex/Contents/MacOS/MontserratFSKit | grep -q "ExtensionFoundation.framework"
 
       - name: Audit Homebrew Formula
         run: |

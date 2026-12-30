@@ -6,6 +6,15 @@ import MontserratCore
 import Darwin
 #endif
 
+public struct LogEntry: Identifiable, Sendable {
+    public let id = UUID()
+    public let text: String
+
+    public init(_ text: String) {
+        self.text = text
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var disks: [DiskInfo] = []
@@ -13,16 +22,20 @@ public final class AppModel: ObservableObject {
     @Published public var autoMountEnabled: Bool = false
     @Published public var useFakeroot: Bool = false
     @Published public var launchAtLoginEnabled: Bool = false
+    @Published public var launchAtLoginStatus: SMAppService.Status = .notRegistered
     @Published public var hasLegacyDaemon: Bool = false
+    @Published public var fskitStatus: EngineRegistry.FSKitExtensionStatus? = nil
+    @Published public var fuseTInstalled: Bool = true
     @Published public var availableUpdate: ReleaseUpdate? = nil
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
+    @Published public var busyTargets: Set<String> = []
     @Published public var selectedDiskForRepair: String? = nil
     @Published public var statusMessage: String = "Ready"
     @Published public var lastError: String? = nil
     @Published public var isRefreshing: Bool = false
-    @Published public var logs: [String] = []
+    @Published public var logs: [LogEntry] = []
 
     private let watcher = DiskWatcher()
     private let mountManager = MountManager.shared
@@ -62,6 +75,76 @@ public final class AppModel: ObservableObject {
         lastError = nil
     }
 
+    public func isBusy(_ target: String) -> Bool {
+        let clean = DiskProbe.cleanBSDName(target)
+        return busyTargets.contains(target) || busyTargets.contains(clean) || busyTargets.contains("/dev/\(clean)")
+    }
+
+    private func beginBusy(_ target: String) -> Bool {
+        let key = DiskProbe.cleanBSDName(target)
+        if busyTargets.contains(key) || busyTargets.contains(target) {
+            return false
+        }
+        busyTargets.insert(key)
+        busyTargets.insert(target)
+        return true
+    }
+
+    private func endBusy(_ target: String) {
+        let key = DiskProbe.cleanBSDName(target)
+        busyTargets.remove(key)
+        busyTargets.remove(target)
+    }
+
+    public func openFSKitSettings() {
+        if EngineRegistry.openFileSystemExtensionsSettings() {
+            return
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    public func openFuseTDownload() {
+        if let url = URL(string: "https://www.fuse-t.org/") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func copyFuseTInstallCommand() {
+        let cmd = "brew install --cask macos-fuse-t/homebrew-cask/fuse-t"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        statusMessage = "Copied FUSE-T install command"
+        log("Copied to clipboard: \(cmd)")
+    }
+
+    public func copyDiagnosticsToClipboard() {
+        let recentLogs = logs.map(\.text)
+        statusMessage = "Collecting diagnostics..."
+        Task.detached {
+            let report = SystemDoctor.run().formattedPlainText()
+            let logSection = recentLogs.isEmpty
+                ? ""
+                : "\n\nRecent Activity:\n" + recentLogs.suffix(30).joined(separator: "\n")
+            let fullText = report + logSection
+            await MainActor.run {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(fullText, forType: .string)
+                self.statusMessage = "Diagnostics copied"
+                self.log("Copied system diagnostics to clipboard")
+            }
+        }
+    }
+
+    public func clearLogs() {
+        logs.removeAll()
+    }
+
     public func setLaunchAtLogin(_ enabled: Bool) {
         lastError = nil
         do {
@@ -70,11 +153,21 @@ public final class AppModel: ObservableObject {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
-            statusMessage = launchAtLoginEnabled ? "Launch at login enabled" : "Launch at login disabled"
-            log(statusMessage)
+            let status = SMAppService.mainApp.status
+            launchAtLoginStatus = status
+            launchAtLoginEnabled = (status == .enabled)
+            if status == .requiresApproval {
+                statusMessage = "Approve Montserrat in Login Items"
+                log("Login item registered; waiting for approval in System Settings")
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                statusMessage = launchAtLoginEnabled ? "Launch at login enabled" : "Launch at login disabled"
+                log(statusMessage)
+            }
         } catch {
-            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+            let status = SMAppService.mainApp.status
+            launchAtLoginStatus = status
+            launchAtLoginEnabled = (status == .enabled)
             lastError = "Could not update Login Item: \(error.localizedDescription)"
             log(lastError!)
         }
@@ -94,7 +187,9 @@ public final class AppModel: ObservableObject {
             let activeMounts = mountManager.activeMounts()
             let containerSessions = ContainerManager.shared.activeSessions()
             let hasLegacyDaemon = PrivilegeManager.hasLegacyDaemonInstalled()
-            let loginEnabled = (SMAppService.mainApp.status == .enabled)
+            let loginStatus = SMAppService.mainApp.status
+            let fskitStatus = EngineRegistry.inspectFSKitExtensionStatus()
+            let fuseTInstalled = EngineRegistry.isFuseTInstalled()
             let testDiskNGPath = EngineRegistry.findBinary("testdisk-ng", requireRootOwned: false)
             let photoRecNGPath = EngineRegistry.findBinary("photorec-ng", requireRootOwned: false)
 
@@ -103,8 +198,11 @@ public final class AppModel: ObservableObject {
                 self.disks = disks
                 self.activeMounts = activeMounts
                 self.containerSessions = containerSessions
-                self.launchAtLoginEnabled = loginEnabled
+                self.launchAtLoginStatus = loginStatus
+                self.launchAtLoginEnabled = (loginStatus == .enabled)
                 self.hasLegacyDaemon = hasLegacyDaemon
+                self.fskitStatus = fskitStatus
+                self.fuseTInstalled = fuseTInstalled
                 self.testDiskNGPath = testDiskNGPath
                 self.photoRecNGPath = photoRecNGPath
                 self.isRefreshing = false
@@ -264,6 +362,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func mount(target: String, readOnly: Bool = false) {
+        guard beginBusy(target) else { return }
         let fakeroot = useFakeroot
         lastError = nil
         log("Mounting \(target) (RO: \(readOnly), fakeroot: \(fakeroot))...")
@@ -279,6 +378,7 @@ public final class AppModel: ObservableObject {
                     let res = try Self.runPrivilegedCLI(arguments: args)
                     let mountedPath = Self.parseMountedPath(from: res.stdout) ?? "/Volumes"
                     await MainActor.run {
+                        self.endBusy(target)
                         self.log("Mounted \(target) at \(mountedPath)")
                         self.statusMessage = "Mounted at \(mountedPath)"
                         NotificationManager.shared.post(
@@ -296,6 +396,7 @@ public final class AppModel: ObservableObject {
                 )
                 let rec = try MountManager.shared.mount(req)
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Mounted \(rec.source) at \(rec.mountPoint)")
                     self.statusMessage = "Mounted at \(rec.mountPoint)"
                     NotificationManager.shared.post(
@@ -309,6 +410,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Mount failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Mount failed"
@@ -400,6 +502,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func unmount(target: String) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Unmounting \(target)...")
         statusMessage = "Unmounting..."
@@ -415,6 +518,7 @@ public final class AppModel: ObservableObject {
                     }
                 }
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Unmounted \(target)")
                     self.statusMessage = "Unmounted \(target)"
                     NotificationManager.shared.post(event: .volumeUnmounted(volume: target))
@@ -422,6 +526,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Unmount error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Unmount failed"
@@ -431,6 +536,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func eject(disk: String) {
+        guard beginBusy(disk) else { return }
         lastError = nil
         log("Ejecting \(disk)...")
         statusMessage = "Ejecting..."
@@ -446,6 +552,7 @@ public final class AppModel: ObservableObject {
                     }
                 }
                 await MainActor.run {
+                    self.endBusy(disk)
                     self.log("Ejected \(disk)")
                     self.statusMessage = "Ejected \(disk)"
                     NotificationManager.shared.post(event: .volumeUnmounted(volume: disk))
@@ -453,6 +560,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(disk)
                     self.log("Eject error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Eject failed"
@@ -462,6 +570,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func checkReadOnly(target: String) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Checking (read-only) \(target)...")
         statusMessage = "Checking..."
@@ -470,6 +579,7 @@ public final class AppModel: ObservableObject {
                 if Self.requiresElevation(for: target, writeAccess: false) {
                     let res = try Self.runPrivilegedCLI(arguments: ["check", target, "--force"])
                     await MainActor.run {
+                        self.endBusy(target)
                         self.log(res.stdout)
                         self.statusMessage = "Check completed cleanly"
                         self.refresh()
@@ -479,6 +589,7 @@ public final class AppModel: ObservableObject {
 
                 let result = try DiskRepairTool.repair(target: target, force: true, autoFix: false)
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Check result for \(target): exit code \(result.exitCode)")
                     self.log(result.details)
                     self.statusMessage = result.wasClean ? "Filesystem is clean" : "Check found issues"
@@ -486,6 +597,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Check error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Check failed"
@@ -495,6 +607,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func repair(target: String) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Checking and repairing \(target)...")
         statusMessage = "Repairing..."
@@ -503,6 +616,7 @@ public final class AppModel: ObservableObject {
                 if Self.requiresElevation(for: target, writeAccess: true) {
                     let res = try Self.runPrivilegedCLI(arguments: ["repair", target, "--force"])
                     await MainActor.run {
+                        self.endBusy(target)
                         self.log(res.stdout)
                         self.statusMessage = "Repair completed successfully"
                         NotificationManager.shared.post(
@@ -515,6 +629,7 @@ public final class AppModel: ObservableObject {
 
                 let result = try DiskRepairTool.repair(target: target, force: true, autoFix: true)
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Repair result for \(target): exit code \(result.exitCode)")
                     self.log(result.details)
                     self.statusMessage = result.success ? "Repair completed successfully" : "Repair reported warnings"
@@ -529,6 +644,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Repair error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Repair failed"
@@ -538,6 +654,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func format(target: String, type: FileSystemKind, label: String) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Formatting \(target) as \(type.displayName)...")
         statusMessage = "Formatting..."
@@ -548,6 +665,7 @@ public final class AppModel: ObservableObject {
                         arguments: ["format", target, "--type", type.rawValue, "--label", label, "--force", "--yes"]
                     )
                     await MainActor.run {
+                        self.endBusy(target)
                         self.log("Formatted \(target) successfully")
                         self.statusMessage = "Formatted \(target)"
                         NotificationManager.shared.post(
@@ -561,6 +679,7 @@ public final class AppModel: ObservableObject {
                 let opts = FormatOptions(type: type, label: label, force: true)
                 _ = try DiskFormatTool.format(target: target, options: opts)
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Formatted \(target) successfully")
                     self.statusMessage = "Formatted \(target)"
                     NotificationManager.shared.post(
@@ -570,6 +689,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Format error: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Format failed"
@@ -579,6 +699,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func unlockLUKS(target: String, passphrase: String, readOnly: Bool = true) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Unlocking LUKS container \(target)...")
         statusMessage = "Unlocking LUKS..."
@@ -589,6 +710,7 @@ public final class AppModel: ObservableObject {
                     if readOnly { args.append("--read-only") }
                     let res = try Self.runPrivilegedCLI(arguments: args, stdinContent: passphrase + "\n")
                     await MainActor.run {
+                        self.endBusy(target)
                         let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.log(summary.isEmpty ? "Unlocked \(target) via administrator authorization" : summary)
                         self.statusMessage = "Unlocked \(target)"
@@ -604,6 +726,7 @@ public final class AppModel: ObservableObject {
                     mountInnerVolume: true
                 )
                 await MainActor.run {
+                    self.endBusy(target)
                     let dest = session.mountedVolumePoint ?? session.virtualBlockPath
                     self.log("Unlocked \(target) -> \(dest)")
                     self.statusMessage = "Unlocked \(session.volumeName)"
@@ -611,6 +734,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("LUKS unlock failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "LUKS unlock failed"
@@ -620,6 +744,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func activateLVM2(target: String, readOnly: Bool = true) {
+        guard beginBusy(target) else { return }
         lastError = nil
         log("Activating LVM2 volume group on \(target)...")
         statusMessage = "Activating LVM2..."
@@ -630,6 +755,7 @@ public final class AppModel: ObservableObject {
                     if readOnly { args.append("--read-only") }
                     let res = try Self.runPrivilegedCLI(arguments: args)
                     await MainActor.run {
+                        self.endBusy(target)
                         let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.log(summary.isEmpty ? "Activated LVM2 on \(target) via administrator authorization" : summary)
                         self.statusMessage = "Activated LVM2"
@@ -644,12 +770,14 @@ public final class AppModel: ObservableObject {
                     mountVolumes: true
                 )
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("Activated \(sessions.count) logical volume(s) from \(target)")
                     self.statusMessage = "Activated \(sessions.count) LV(s)"
                     self.refresh()
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("LVM2 activation failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "LVM2 activation failed"
@@ -659,6 +787,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func assembleRAID(target: String) {
+        guard beginBusy(target) else { return }
         lastError = nil
         let currentDisks = self.disks
         log("Inspecting and assembling Linux mdadm RAID array for \(target)...")
@@ -668,6 +797,7 @@ public final class AppModel: ObservableObject {
                 if Self.requiresElevation(for: target, writeAccess: false) {
                     let res = try Self.runPrivilegedCLI(arguments: ["raid", "assemble", target, "--auto-siblings"])
                     await MainActor.run {
+                        self.endBusy(target)
                         let summary = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.log(summary.isEmpty ? "Assembled RAID array for \(target) via administrator authorization" : summary)
                         self.statusMessage = "Assembled RAID"
@@ -693,6 +823,7 @@ public final class AppModel: ObservableObject {
                 let memberCount = members.count
                 let session = try ContainerManager.shared.assembleRAID(memberPaths: members, mountInnerVolume: true)
                 await MainActor.run {
+                    self.endBusy(target)
                     let dest = session.mountedVolumePoint ?? session.virtualBlockPath
                     self.log("Assembled \(session.containerKind) (\(session.volumeName)) across \(memberCount) member(s) -> \(dest)")
                     self.statusMessage = "Assembled \(session.containerKind)"
@@ -700,6 +831,7 @@ public final class AppModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(target)
                     self.log("RAID assembly failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "RAID assembly failed"
@@ -709,6 +841,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func closeContainer(_ session: UnlockedContainerSession) {
+        guard beginBusy(session.id) else { return }
         lastError = nil
         log("Closing \(session.containerKind) session \(session.volumeName)...")
         statusMessage = "Closing \(session.volumeName)..."
@@ -733,12 +866,14 @@ public final class AppModel: ObservableObject {
                     }
                 }
                 await MainActor.run {
+                    self.endBusy(session.id)
                     self.log("Closed \(session.containerKind) session \(session.volumeName)")
                     self.statusMessage = "Closed \(session.volumeName)"
                     self.refresh()
                 }
             } catch {
                 await MainActor.run {
+                    self.endBusy(session.id)
                     self.log("Close session failed: \(error.localizedDescription)")
                     self.lastError = error.localizedDescription
                     self.statusMessage = "Close session failed"
@@ -846,7 +981,7 @@ public final class AppModel: ObservableObject {
 
     public func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        logs.append("[\(timestamp)] \(message)")
+        logs.append(LogEntry("[\(timestamp)] \(message)"))
         if logs.count > 100 {
             logs.removeFirst()
         }

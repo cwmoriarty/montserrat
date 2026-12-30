@@ -342,6 +342,10 @@ int cowfs_lvm_open_lv(
 
     uint64_t extent_sectors = 8192ULL;
     (void)find_u64_prop(p + 1, vg_end, "extent_size", &extent_sectors);
+    if (extent_sectors == 0ULL || extent_sectors > (1ULL << 26)) {
+        rc = -EINVAL;
+        goto fail;
+    }
     ctx->extent_bytes = extent_sectors * 512ULL;
 
     /* Match VG physical_volumes { pv0 { id = "..." pe_start = ... } } against opened PVs */
@@ -427,13 +431,17 @@ int cowfs_lvm_open_lv(
                     (void)find_u64_prop(sp + 1, sclose, "stripe_count", &s_stripes);
                     (void)find_u64_prop(sp + 1, sclose, "stripe_size", &s_stripe_sec);
                     if (s_stripes == 0 || s_stripes > MAX_LVM_STRIPES) { rc = -ENOTSUP; goto fail; }
+                    if (s_stripe_sec == 0ULL) s_stripe_sec = 128ULL;
+                    if (s_stripe_sec > (1ULL << 26)) { rc = -EINVAL; goto fail; }
+                    if (s_start > UINT64_MAX - s_cnt) { rc = -EINVAL; goto fail; }
+                    if (s_start + s_cnt > UINT64_MAX / ctx->extent_bytes) { rc = -EINVAL; goto fail; }
 
                     lvm_segment_t *seg = &ctx->segs[ctx->seg_count++];
                     memset(seg, 0, sizeof(*seg));
                     seg->start_extent = s_start;
                     seg->extent_count = s_cnt;
                     seg->stripe_count = (uint32_t)s_stripes;
-                    seg->stripe_bytes = (s_stripe_sec ? s_stripe_sec : 128ULL) * 512ULL;
+                    seg->stripe_bytes = s_stripe_sec * 512ULL;
                     for (size_t k = 0; k < MAX_LVM_STRIPES; k++) seg->pv_idx[k] = -1;
 
                     const char *st_kw = strstr(sp + 1, "stripes");
@@ -464,11 +472,15 @@ int cowfs_lvm_open_lv(
                             rc = -ENODEV;
                             goto fail;
                         }
+                        if (seg->start_pe[k] > UINT64_MAX / ctx->extent_bytes) { rc = -EINVAL; goto fail; }
+                        uint64_t pe_off_bytes = seg->start_pe[k] * ctx->extent_bytes;
+                        if (ctx->pvs[matched_pv].pe_start > UINT64_MAX - pe_off_bytes) { rc = -EINVAL; goto fail; }
                         seg->pv_idx[k] = matched_pv;
                     }
                     uint64_t seg_end_ext = seg->start_extent + seg->extent_count;
-                    if (seg_end_ext * ctx->extent_bytes > ctx->total_bytes) {
-                        ctx->total_bytes = seg_end_ext * ctx->extent_bytes;
+                    uint64_t seg_end_bytes = seg_end_ext * ctx->extent_bytes;
+                    if (seg_end_bytes > ctx->total_bytes) {
+                        ctx->total_bytes = seg_end_bytes;
                     }
                 }
                 sp = sclose;
@@ -530,7 +542,7 @@ const char *cowfs_lvm_lv_name(const cowfs_lvm_lv_ctx_t *lv) {
 }
 
 static int lvm_lv_io(cowfs_lvm_lv_ctx_t *lv, int is_write, uint64_t offset, size_t length, void *buffer) {
-    if (!lv || (!buffer && length > 0)) return -EINVAL;
+    if (!lv || (!buffer && length > 0) || lv->extent_bytes == 0ULL) return -EINVAL;
     if (is_write && lv->read_only) return -EROFS;
     if (length == 0) return 0;
     if (offset > lv->total_bytes || (uint64_t)length > lv->total_bytes - offset) return is_write ? -ENOSPC : -EIO;
@@ -564,18 +576,29 @@ static int lvm_lv_io(cowfs_lvm_lv_ctx_t *lv, int is_write, uint64_t offset, size
 
         if (seg->stripe_count <= 1U) {
             pv_i = seg->pv_idx[0];
-            phys_off = lv->pvs[pv_i].pe_start + seg->start_pe[0] * lv->extent_bytes + seg_rel;
+            uint64_t base_off = lv->pvs[pv_i].pe_start + seg->start_pe[0] * lv->extent_bytes;
+            if (base_off > UINT64_MAX - seg_rel) { rc = -EIO; break; }
+            phys_off = base_off + seg_rel;
         } else {
+            if (seg->stripe_bytes == 0ULL) { rc = -EINVAL; break; }
             uint64_t chunk_no = seg_rel / seg->stripe_bytes;
             uint64_t in_chunk = seg_rel % seg->stripe_bytes;
             uint32_t stripe_idx = (uint32_t)(chunk_no % seg->stripe_count);
             uint64_t stripe_row = chunk_no / seg->stripe_count;
             pv_i = seg->pv_idx[stripe_idx];
-            phys_off = lv->pvs[pv_i].pe_start + seg->start_pe[stripe_idx] * lv->extent_bytes +
-                       stripe_row * seg->stripe_bytes + in_chunk;
+            if (stripe_row > UINT64_MAX / seg->stripe_bytes) { rc = -EIO; break; }
+            uint64_t row_off = stripe_row * seg->stripe_bytes;
+            uint64_t base_off = lv->pvs[pv_i].pe_start + seg->start_pe[stripe_idx] * lv->extent_bytes;
+            if (base_off > UINT64_MAX - row_off || base_off + row_off > UINT64_MAX - in_chunk) { rc = -EIO; break; }
+            phys_off = base_off + row_off + in_chunk;
             if (in_chunk + step > seg->stripe_bytes) {
                 step = (size_t)(seg->stripe_bytes - in_chunk);
             }
+        }
+
+        if (phys_off > lv->pvs[pv_i].dev_size || (uint64_t)step > lv->pvs[pv_i].dev_size - phys_off) {
+            rc = -EIO;
+            break;
         }
 
         if (is_write) {
@@ -670,15 +693,20 @@ static int probe_mdraid_fd(int fd, uint64_t dev_size, uint32_t align, cowfs_mdra
         uint16_t role = cfs_le16(sb + 256U + (size_t)dev_num * 2U);
         if (role >= raid_disks) return -ENODEV; /* spare or faulty */
 
+        uint32_t eff_chunk_sec = chunk_sec ? chunk_sec : 128U;
+        if (eff_chunk_sec > 131072U) return -EINVAL; /* max 64 MiB chunk */
+        if (data_off_sec > UINT64_MAX / 512ULL) return -EINVAL;
+        uint64_t usable_sec = comp_sec ? comp_sec : data_sz_sec;
+        if (usable_sec > (UINT64_MAX / 512ULL) / (uint64_t)raid_disks) return -EINVAL;
+
         out->major_ver = 1;
         out->minor_ver = v1_minors[k];
         out->level = (int)level;
         out->layout = layout;
         out->raid_disks = raid_disks;
         out->dev_role = role;
-        out->chunk_bytes = (chunk_sec ? chunk_sec : 128U) * 512U;
+        out->chunk_bytes = eff_chunk_sec * 512U;
         out->data_offset = data_off_sec * 512ULL;
-        uint64_t usable_sec = comp_sec ? comp_sec : data_sz_sec;
         out->component_bytes = usable_sec * 512ULL;
 
         if (level == 0) out->array_bytes = out->component_bytes * raid_disks;
@@ -706,6 +734,9 @@ static int probe_mdraid_fd(int fd, uint64_t dev_size, uint32_t align, cowfs_mdra
             uint32_t chunk_bytes = cfs_le32(sb0 + 72);
             uint32_t role = cfs_le32(sb0 + 1004); /* this_disk.raid_disk */
             if (raid_disks == 0 || raid_disks > MAX_RAID_DISKS || role >= raid_disks) return -ENOTSUP;
+            uint32_t eff_chunk = chunk_bytes ? chunk_bytes : 65536U;
+            if (eff_chunk < 4096U || eff_chunk > (64U << 20)) return -EINVAL;
+            if ((uint64_t)comp_kib > (UINT64_MAX / 1024ULL) / (uint64_t)raid_disks) return -EINVAL;
 
             out->major_ver = 0;
             out->minor_ver = (int)cfs_le32(sb0 + 8);
@@ -713,10 +744,11 @@ static int probe_mdraid_fd(int fd, uint64_t dev_size, uint32_t align, cowfs_mdra
             out->layout = layout;
             out->raid_disks = raid_disks;
             out->dev_role = role;
-            out->chunk_bytes = chunk_bytes ? chunk_bytes : 65536U;
+            out->chunk_bytes = eff_chunk;
             out->data_offset = 0ULL;
             out->component_bytes = (uint64_t)comp_kib * 1024ULL;
             if (out->component_bytes == 0) out->component_bytes = sb0_off;
+            if (out->component_bytes > UINT64_MAX / (uint64_t)raid_disks) return -EINVAL;
 
             if (level == 0) out->array_bytes = out->component_bytes * raid_disks;
             else if (level == 1) out->array_bytes = out->component_bytes;
@@ -891,7 +923,7 @@ static void raid5_map_stripe(
 }
 
 int cowfs_mdraid_pread(cowfs_mdraid_t *raid, uint64_t offset, size_t length, void *buffer) {
-    if (!raid || (!buffer && length > 0)) return -EINVAL;
+    if (!raid || (!buffer && length > 0) || raid->chunk_bytes == 0U) return -EINVAL;
     if (length == 0) return 0;
     if (offset > raid->array_bytes || (uint64_t)length > raid->array_bytes - offset) return -EIO;
 

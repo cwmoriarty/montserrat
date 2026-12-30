@@ -17,21 +17,30 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.1.0</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
     <key>CFBundleVersion</key>
-    <string>13</string>
+    <string>14</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.4</string>
     <key>EXAppExtensionAttributes</key>
     <dict>
         <key>EXExtensionPointIdentifier</key>
         <string>com.apple.fskit.fsmodule</string>
-        <key>EXExtensionPrincipalClass</key>
-        <string>MontserratFSKit.Ext4FSUnaryFileSystem</string>
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>fr</string>
+        </dict>
         <key>FSShortName</key>
         <string>ext4</string>
         <key>FSSupportsBlockResources</key>
         <true/>
+        <key>FSSupportsServerURLs</key>
+        <false/>
         <key>FSMediaTypes</key>
         <dict>
             <key>0FC63DAF-8483-4772-8E79-3D69D8477DE4</key>
@@ -40,6 +49,18 @@
                 <dict>
                     <key>Content Hint</key>
                     <string>0FC63DAF-8483-4772-8E79-3D69D8477DE4</string>
+                    <key>Leaf</key>
+                    <true/>
+                </dict>
+                <key>FSProbeOrder</key>
+                <integer>1000</integer>
+            </dict>
+            <key>Linux</key>
+            <dict>
+                <key>FSMediaProperties</key>
+                <dict>
+                    <key>Content Hint</key>
+                    <string>Linux</string>
                     <key>Leaf</key>
                     <true/>
                 </dict>

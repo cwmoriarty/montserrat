@@ -280,6 +280,7 @@ int cowfs_argon2_derive(
     size_t out_len
 ) {
     if (!salt || salt_len < 8U || !out_key || out_len < 4U) return -EINVAL;
+    if (pass_len > UINT32_MAX || salt_len > UINT32_MAX || out_len > UINT32_MAX) return -EINVAL;
     if (time_cost < 1U || time_cost > COWFS_ARGON2_MAX_TIME_COST ||
         parallelism < 1U || parallelism > 64U) return -EINVAL;
     if (memory_kib < 8U * parallelism || memory_kib > COWFS_ARGON2_MAX_MEMORY_KIB) return -EINVAL;

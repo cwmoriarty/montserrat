@@ -47,6 +47,8 @@ struct MontserratCLI {
                 try handleRecover(args: subArgs)
             case "cleanup-daemon":
                 try handleCleanupLegacyDaemon()
+            case "doctor":
+                try handleDoctor(args: subArgs)
             case "engines":
                 handleEngines()
             case "install-fuse-t":
@@ -88,6 +90,7 @@ struct MontserratCLI {
           sparsebundle <info|mount|extract|unmount> Mount or extract .sparsebundle, Backups.backupdb, or APFS snapshots
           recover <disk|file> [options]    Generate diagnostics and launch TestDisk-NG / PhotoRec-NG
           cleanup-daemon                   Remove any legacy v1.x montserratd LaunchDaemon
+          doctor [--json]                  Check system readiness, FSKit, FUSE-T, and engines
           engines                          Check status and paths of filesystem engines
           install-fuse-t                   Install bundled FUSE-T runtime package
 
@@ -874,10 +877,27 @@ struct MontserratCLI {
         }
     }
 
+    static func handleDoctor(args: [String]) throws {
+        let asJson = args.contains("--json")
+        let report = SystemDoctor.run()
+        if asJson {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(report)
+            print(String(data: data, encoding: .utf8) ?? "{}")
+        } else {
+            print(report.formattedPlainText())
+        }
+        if report.hasErrors {
+            exit(1)
+        }
+    }
+
     static func handleEngines() {
+        let fskit = EngineRegistry.inspectFSKitExtensionStatus()
         print("Montserrat Engine and Dependency Status:")
-        print("  Apple FSKit (15.4+): \(EngineRegistry.isNativeFSKitRuntimeAvailable() ? "AVAILABLE" : "Unavailable (< macOS 15.4)")")
-        print("  FSKit Extension:     \(EngineRegistry.findFSKitExtensionBundle() ?? "Not staged")")
+        print("  Apple FSKit (15.4+): \(fskit.osSupported ? fskit.state.rawValue : "unavailable (< macOS 15.4)")")
+        print("  FSKit Extension:     \(fskit.registeredPath ?? fskit.bundlePath ?? "Not staged")")
         print("  FUSE-T Installed:    \(EngineRegistry.isFuseTInstalled() ? "YES" : "NO")")
 
         let paths = EngineRegistry.discover()

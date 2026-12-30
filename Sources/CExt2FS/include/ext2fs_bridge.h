@@ -32,6 +32,7 @@ typedef struct {
 } ext4_item_attrs_t;
 
 typedef int (*ext4_dir_packer_fn)(void *user_ctx, const char *name, uint64_t ino, uint8_t file_type, uint64_t next_cookie);
+typedef int (*ext4_xattr_cb_fn)(void *user_ctx, const char *name);
 typedef int (*ext4_io_read_fn)(void *io_ctx, uint64_t offset, size_t length, void *buffer, size_t *actually_read);
 typedef int (*ext4_io_write_fn)(void *io_ctx, uint64_t offset, size_t length, const void *buffer, size_t *actually_written);
 typedef int (*ext4_io_flush_fn)(void *io_ctx);
@@ -63,6 +64,9 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
 int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino);
 int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino);
 int ext4_bridge_unlink(ext4_context_t *ctx, uint64_t parent_ino, const char *name);
+int ext4_bridge_getxattr(ext4_context_t *ctx, uint64_t ino, const char *name, void *buf, size_t buflen, size_t *out_len);
+int ext4_bridge_setxattr(ext4_context_t *ctx, uint64_t ino, const char *name, const void *value, size_t value_len, int policy);
+int ext4_bridge_listxattr(ext4_context_t *ctx, uint64_t ino, ext4_xattr_cb_fn cb, void *user_ctx);
 
 #ifdef __cplusplus
 }

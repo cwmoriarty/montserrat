@@ -680,10 +680,19 @@ int cowfs_luks_format(
     uuid_raw[8] = (uint8_t)((uuid_raw[8] & 0x3FU) | 0x80U);
 
     rc = pbkdf2_derive((const char *)master_key, key_bytes, mk_salt, sizeof(mk_salt), LUKS_HASH_SHA256, mk_iters, mk_digest, sizeof(mk_digest));
-    if (rc != 0) { close(fd); return rc; }
+    if (rc != 0) {
+        cowfs_secure_zero(master_key, sizeof(master_key));
+        close(fd);
+        return rc;
+    }
 
     rc = pbkdf2_derive(passphrase, strlen(passphrase), slot_salt, sizeof(slot_salt), LUKS_HASH_SHA256, slot_iters, slot_key, key_bytes);
-    if (rc != 0) { close(fd); return rc; }
+    if (rc != 0) {
+        cowfs_secure_zero(master_key, sizeof(master_key));
+        cowfs_secure_zero(slot_key, sizeof(slot_key));
+        close(fd);
+        return rc;
+    }
 
     size_t af_bytes = (size_t)key_bytes * (size_t)stripes;
     size_t af_alloc = ((af_bytes + 511U) / 512U) * 512U;
@@ -845,6 +854,7 @@ static int json_array_contains_str(const char *arr_start, const char *end, const
 
 static int unlock_luks2(int fd, uint32_t align, const cowfs_luks_info_t *info, const char *json_str, const char *passphrase, uint8_t *out_master_key, uint64_t *out_iv_offset) {
     if (!json_str) return -EINVAL;
+    if (info->key_bytes != 32U && info->key_bytes != 64U) return -ENOTSUP;
     *out_iv_offset = 0;
     const char *jend = json_str + strlen(json_str);
 
@@ -1514,6 +1524,10 @@ int cowfs_lvm_scan(const char *path, cowfs_lvm_vg_info_t *out_vg) {
     snprintf(out_vg->vg_name, sizeof(out_vg->vg_name), "%s", vg_name);
     uint64_t extent_sectors = 8192ULL; /* default 4 MiB = 8192 * 512B */
     (void)lvm_find_u64_prop(p + 1, vg_end, "extent_size", &extent_sectors);
+    if (extent_sectors == 0ULL || extent_sectors > (1ULL << 26)) {
+        free(meta);
+        return -EINVAL;
+    }
     out_vg->extent_bytes = extent_sectors * 512ULL;
 
     /* Locate logical_volumes { ... } block */
@@ -1550,7 +1564,8 @@ int cowfs_lvm_scan(const char *path, cowfs_lvm_vg_info_t *out_vg) {
                     if (!seg_close) break;
 
                     uint64_t ec = 0;
-                    if (lvm_find_u64_prop(seg_p + 1, seg_close, "extent_count", &ec) == 0) {
+                    if (lvm_find_u64_prop(seg_p + 1, seg_close, "extent_count", &ec) == 0 &&
+                        ec <= UINT64_MAX - total_extents) {
                         total_extents += ec;
                     }
                     if (first_seg) {
@@ -1570,7 +1585,10 @@ int cowfs_lvm_scan(const char *path, cowfs_lvm_vg_info_t *out_vg) {
                     seg_p = seg_close;
                 }
 
-                if (total_extents > 0) {
+                if (total_extents > 0 &&
+                    total_extents <= UINT64_MAX / out_vg->extent_bytes &&
+                    first_pe <= UINT64_MAX / out_vg->extent_bytes &&
+                    pe_start <= UINT64_MAX - first_pe * out_vg->extent_bytes) {
                     cowfs_lvm_lv_t *dst = &out_vg->lvs[out_vg->lv_count++];
                     snprintf(dst->name, sizeof(dst->name), "%s", lv_name);
                     dst->size_bytes = total_extents * out_vg->extent_bytes;

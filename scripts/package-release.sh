@@ -71,8 +71,8 @@ cp -RP "$DIST/engines/"* "$APP_RESOURCES/engines/" 2>/dev/null || true
 cp -R "$DIST/conf/"* "$APP_RESOURCES/conf/" 2>/dev/null || true
 
 if [ -d "$DIST/FSKit/MontserratFSKit.appex" ]; then
-    mkdir -p "$APP_CONTENTS/PlugIns"
-    cp -R "$DIST/FSKit/MontserratFSKit.appex" "$APP_CONTENTS/PlugIns/"
+    mkdir -p "$APP_CONTENTS/Extensions"
+    cp -R "$DIST/FSKit/MontserratFSKit.appex" "$APP_CONTENTS/Extensions/"
 fi
 
 # Generate AppIcon.icns using CoreGraphics + iconutil
@@ -104,18 +104,18 @@ for (filename, px) in sizes {
     let s = CGFloat(px)
     let bgRect = NSRect(x: s * 0.06, y: s * 0.06, width: s * 0.88, height: s * 0.88)
     let path = NSBezierPath(roundedRect: bgRect, xRadius: s * 0.2, yRadius: s * 0.2)
-    NSColor(calibratedRed: 0.11, green: 0.14, blue: 0.19, alpha: 1.0).setFill()
+    NSColor(srgbRed: 0x0C / 255.0, green: 0x1F / 255.0, blue: 0x17 / 255.0, alpha: 1.0).setFill()
     path.fill()
 
-    let bodyRect = NSRect(x: s * 0.22, y: s * 0.22, width: s * 0.56, height: s * 0.56)
+    let bodyRect = NSRect(x: s * 0.21, y: s * 0.22, width: s * 0.58, height: s * 0.56)
     let body = NSBezierPath(roundedRect: bodyRect, xRadius: s * 0.09, yRadius: s * 0.09)
-    NSColor(calibratedRed: 0.24, green: 0.62, blue: 0.96, alpha: 1.0).setStroke()
-    body.lineWidth = max(1.0, s * 0.05)
+    NSColor(srgbRed: 0x2D / 255.0, green: 0x6A / 255.0, blue: 0x4F / 255.0, alpha: 1.0).setStroke()
+    body.lineWidth = max(1.0, s * 0.055)
     body.stroke()
 
-    let ledRect = NSRect(x: s * 0.34, y: s * 0.34, width: s * 0.32, height: s * 0.09)
+    let ledRect = NSRect(x: s * 0.33, y: s * 0.34, width: s * 0.34, height: s * 0.09)
     let led = NSBezierPath(roundedRect: ledRect, xRadius: s * 0.045, yRadius: s * 0.045)
-    NSColor(calibratedRed: 0.30, green: 0.85, blue: 0.55, alpha: 1.0).setFill()
+    NSColor(srgbRed: 0x74 / 255.0, green: 0xC6 / 255.0, blue: 0x9D / 255.0, alpha: 1.0).setFill()
     led.fill()
 
     NSGraphicsContext.restoreGraphicsState()
@@ -207,15 +207,32 @@ find "$APP_RESOURCES/bin" "$APP_RESOURCES/engines" -type f -perm +111 2>/dev/nul
     fi
 done
 
-if [ -d "$APP_CONTENTS/PlugIns/MontserratFSKit.appex" ]; then
+if [ -d "$APP_CONTENTS/Extensions/MontserratFSKit.appex" ]; then
     echo "==> Signing embedded FSKit extension..."
-    APPEX_PATH="$APP_CONTENTS/PlugIns/MontserratFSKit.appex"
+    APPEX_PATH="$APP_CONTENTS/Extensions/MontserratFSKit.appex"
     if [ -n "$FSKIT_PROVISIONPROFILE_PATH" ] && [ -f "$FSKIT_PROVISIONPROFILE_PATH" ]; then
         echo "    Embedding provisioned FSKit profile: $FSKIT_PROVISIONPROFILE_PATH"
         cp -p "$FSKIT_PROVISIONPROFILE_PATH" "$APPEX_PATH/Contents/embedded.provisionprofile"
     fi
     if [ -n "$SIGNING_IDENTITY" ] && [ -f "$APPEX_PATH/Contents/embedded.provisionprofile" ] && [ -f "$FSKIT_ENTITLEMENTS" ]; then
-        codesign --force --options runtime --entitlements "$FSKIT_ENTITLEMENTS" --sign "$SIGNING_IDENTITY" "$APPEX_PATH"
+        MERGED_ENT="$(mktemp -t montserrat_fskit_ent).plist"
+        cp "$FSKIT_ENTITLEMENTS" "$MERGED_ENT"
+        PROFILE_PLIST="$(mktemp -t montserrat_fskit_prof).plist"
+        if security cms -D -i "$APPEX_PATH/Contents/embedded.provisionprofile" > "$PROFILE_PLIST" 2>/dev/null; then
+            APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST" 2>/dev/null || true)"
+            TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$PROFILE_PLIST" 2>/dev/null || true)"
+            if [ -n "$APP_ID" ]; then
+                /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $APP_ID" "$MERGED_ENT" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Set :com.apple.application-identifier $APP_ID" "$MERGED_ENT"
+            fi
+            if [ -n "$TEAM_ID" ]; then
+                /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$MERGED_ENT" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Set :com.apple.developer.team-identifier $TEAM_ID" "$MERGED_ENT"
+            fi
+        fi
+        rm -f "$PROFILE_PLIST"
+        codesign --force --options runtime --entitlements "$MERGED_ENT" --sign "$SIGNING_IDENTITY" "$APPEX_PATH"
+        rm -f "$MERGED_ENT"
         if ! codesign -d --entitlements :- "$APPEX_PATH" 2>/dev/null | grep -q "com.apple.developer.fskit.fsmodule"; then
             echo "Error: Signed FSKit extension is missing com.apple.developer.fskit.fsmodule entitlement." >&2
             exit 1
@@ -262,16 +279,32 @@ fi
 
 # 6. Create Installer PKG
 PKG_STAGING="$(mktemp -d -t montserrat_pkg)"
+PKG_SCRIPTS="$(mktemp -d -t montserrat_pkg_scripts)"
 PKG_OUTPUT="$OUT_DIR/Montserrat-$VERSION.pkg"
 
 echo "==> Creating component package: $PKG_OUTPUT..."
 mkdir -p "$PKG_STAGING/Applications"
 cp -R "$APP_BUNDLE" "$PKG_STAGING/Applications/"
 
+cat <<'POSTINSTALL' > "$PKG_SCRIPTS/postinstall"
+#!/bin/sh
+CLI_SRC="/Applications/Montserrat.app/Contents/Resources/bin/montserrat"
+CLI_DST="/usr/local/bin/montserrat"
+if [ -x "$CLI_SRC" ]; then
+    mkdir -p /usr/local/bin 2>/dev/null || true
+    if [ ! -e "$CLI_DST" ] || [ -L "$CLI_DST" ]; then
+        ln -sf "$CLI_SRC" "$CLI_DST" 2>/dev/null || true
+    fi
+fi
+exit 0
+POSTINSTALL
+chmod 755 "$PKG_SCRIPTS/postinstall"
+
 if [ -n "$INSTALLER_IDENTITY" ]; then
     echo "==> Building signed installer package..."
     pkgbuild \
         --root "$PKG_STAGING" \
+        --scripts "$PKG_SCRIPTS" \
         --identifier "com.cwmoriarty.montserrat.pkg" \
         --version "$VERSION" \
         --install-location "/" \
@@ -280,13 +313,14 @@ if [ -n "$INSTALLER_IDENTITY" ]; then
 else
     pkgbuild \
         --root "$PKG_STAGING" \
+        --scripts "$PKG_SCRIPTS" \
         --identifier "com.cwmoriarty.montserrat.pkg" \
         --version "$VERSION" \
         --install-location "/" \
         "$PKG_OUTPUT" >/dev/null
 fi
 
-rm -rf "$PKG_STAGING"
+rm -rf "$PKG_STAGING" "$PKG_SCRIPTS"
 
 # 7. Notarization
 should_notarize="false"
