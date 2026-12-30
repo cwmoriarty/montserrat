@@ -1,8 +1,8 @@
 class Montserrat < Formula
   desc "Read/write ext2/3/4 and NTFS plus read-only Linux/Apple filesystems for macOS"
   homepage "https://monsterrat.app"
-  url "https://github.com/cwmoriarty/montserrat/releases/download/v2.1.0/montserrat-universal-v2.1.0.tar.gz"
-  sha256 "875cc48015ca55c15b0f2738dd8f1f1fe2167d8263eb817b7e3d1f0a1ddc7663"
+  url "https://github.com/cwmoriarty/montserrat/releases/download/v2.1.1/montserrat-universal-v2.1.1.tar.gz"
+  sha256 "549e7a243c297f5b12e93b2ba3a6847bde8fc66798abe5cfa804c2e78adfc971"
   license "MIT"
 
   head do
