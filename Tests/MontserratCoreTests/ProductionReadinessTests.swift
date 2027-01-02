@@ -556,4 +556,21 @@ struct ProductionReadinessTests {
         let badShell = try CommandRunner.run(cli, arguments: ["completions", "csh"], timeout: 5.0)
         #expect(badShell.exitCode != 0)
     }
+
+    @Test("v2.2.1: DiskProbe hides and protects macOS Cryptex, DDI, and Xcode Simulator disk images")
+    func testDiskProbeHidesSystemRuntimeDiskImages() {
+        #expect(DiskProbe.isSystemRuntimeMountPath("/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime"))
+        #expect(DiskProbe.isSystemRuntimeMountPath("/System/Developer"))
+        #expect(DiskProbe.isSystemRuntimeMountPath("/Library/Developer/CoreSimulator/Volumes/iOS_27"))
+        #expect(!DiskProbe.isSystemRuntimeMountPath("/Volumes/LinuxBackup"))
+        #expect(!DiskProbe.isSystemRuntimeMountPath("/Volumes/SimulatorBackup"))
+        #expect(!DiskProbe.isSystemRuntimeMountPath(nil))
+
+        let externalDisks = DiskProbe.listDisks(includeInternal: false)
+        for disk in externalDisks {
+            for vol in disk.volumes {
+                #expect(!DiskProbe.isSystemRuntimeMountPath(vol.systemMountPoint))
+            }
+        }
+    }
 }

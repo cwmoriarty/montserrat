@@ -201,10 +201,13 @@ struct MontserratCLI {
             return
         }
 
+        let byteFormatter = ByteCountFormatter()
+        byteFormatter.countStyle = .file
+
         for disk in disks {
-            let sizeGb = String(format: "%.1f GB", Double(disk.size) / 1_000_000_000.0)
+            let diskSizeStr = byteFormatter.string(fromByteCount: Int64(min(disk.size, UInt64(Int64.max))))
             let conn = disk.connection ?? "Unknown"
-            print("Disk /dev/\(disk.bsdName) [\(disk.name), \(sizeGb), \(conn)]:")
+            print("Disk /dev/\(disk.bsdName) [\(disk.name), \(diskSizeStr), \(conn)]:")
 
             if disk.volumes.isEmpty {
                 print("  (no partitions)")
@@ -212,7 +215,7 @@ struct MontserratCLI {
             }
 
             for vol in disk.volumes {
-                let partSizeMb = String(format: "%.1f MB", Double(vol.size) / 1_000_000.0)
+                let partSizeStr = byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max))))
                 let fs = vol.fileSystem.kind.displayName
                 let label = vol.fileSystem.label ?? "Untitled"
                 let state = vol.fileSystem.state == .clean ? "" : " [\(vol.fileSystem.state.description)]"
@@ -223,7 +226,7 @@ struct MontserratCLI {
                     mount = ""
                 }
 
-                print("  - /dev/\(vol.bsdName): \(fs) \"\(label)\" (\(partSizeMb))\(state)\(mount)")
+                print("  - /dev/\(vol.bsdName): \(fs) \"\(label)\" (\(partSizeStr))\(state)\(mount)")
             }
         }
     }

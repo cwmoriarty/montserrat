@@ -830,6 +830,6 @@ struct BugReviewRegressionTests {
             #expect(!rootConf.hasPrefix("\(cwd)/dist/conf"))
             #expect(!rootConf.hasPrefix("\(cwd)/engines/conf"))
         }
-        #expect(MontserratVersion.current == "2.2.0")
+        #expect(MontserratVersion.current == "2.2.1")
     }
 }

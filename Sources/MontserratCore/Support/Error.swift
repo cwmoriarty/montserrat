@@ -19,8 +19,10 @@ public enum MontserratError: LocalizedError, Sendable {
             return "Permission denied: \(action) requires administrator (root) privileges."
         case .diskNotFound(let disk):
             return "Disk or partition not found: \(disk)"
-        case .internalDiskProtected(let disk):
-            return "Safety Violation: \(disk) is an internal macOS system disk and is strictly protected."
+        case .internalDiskProtected(let detail):
+            return detail.contains(" ")
+                ? "Safety violation: \(detail)"
+                : "Safety violation: \(detail) is a protected macOS system disk."
         case .unsupportedFileSystem(let fs):
             return "File system '\(fs)' is not supported for native mounting."
         case .engineNotFound(let engine):

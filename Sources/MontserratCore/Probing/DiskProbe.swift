@@ -102,6 +102,23 @@ public enum DiskProbe {
         return "disk\(digits)"
     }
 
+    /// Returns true if a mount path belongs to macOS system Cryptex, Xcode Simulator runtime, or DDI mounts.
+    public static func isSystemRuntimeMountPath(_ path: String?) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let prefixes = [
+            "/private/var/run/com.apple.security.cryptexd",
+            "/var/run/com.apple.security.cryptexd",
+            "/System/Developer",
+            "/System/Volumes/",
+            "/Library/Developer/CoreSimulator",
+            "/Library/Developer/Cryptexes",
+            "/private/var/db/cryptex"
+        ]
+        return prefixes.contains { raw == $0 || raw.hasPrefix($0 + "/") || ($0.hasSuffix("/") && raw.hasPrefix($0)) }
+    }
+
     /// Lists all disks currently connected to the system using native IOKit + DiskArbitration
     /// (zero subprocess spawns; falls back to diskutil only if native APIs are unavailable).
     public static func listDisks(includeInternal: Bool = false) -> [DiskInfo] {
@@ -109,7 +126,9 @@ public enum DiskProbe {
         let activeSysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
 
         #if canImport(IOKit) && canImport(DiskArbitration)
-        if let mediaMap = nativeMediaDescriptions() {
+        if let snapshot = nativeMediaSnapshot() {
+            let mediaMap = snapshot.descriptions
+            let systemRuntimeWholeDisks = snapshot.systemRuntimeWholeDisks
             var wholeDisks: [(bsdName: String, desc: [String: Any])] = []
             var partitionsByWhole: [String: [String]] = [:]
 
@@ -129,9 +148,10 @@ public enum DiskProbe {
 
             var results: [DiskInfo] = []
             for entry in wholeDisks {
+                let isSystemRuntime = systemRuntimeWholeDisks.contains(entry.bsdName)
                 if !includeInternal {
                     let isInternal = (entry.desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool) ?? false
-                    if isInternal {
+                    if isInternal || isSystemRuntime {
                         continue
                     }
                 }
@@ -145,7 +165,8 @@ public enum DiskProbe {
                     childPartitionIDs: childParts,
                     mediaMap: mediaMap,
                     activeRecords: activeRecords,
-                    activeSysMounts: activeSysMounts
+                    activeSysMounts: activeSysMounts,
+                    isSystemRuntimeDisk: isSystemRuntime
                 ) else { continue }
 
                 if !includeInternal && diskInfo.isInternal {
@@ -214,7 +235,10 @@ public enum DiskProbe {
 
         #if canImport(IOKit) && canImport(DiskArbitration)
         if let desc = nativeDescription(for: cleanBsd) {
-            let mediaMap = includeVolumes ? nativeMediaDescriptions() : nil
+            let snapshot = nativeMediaSnapshot()
+            let mediaMap = includeVolumes ? snapshot?.descriptions : nil
+            let wholeDiskBsd = nativeParentWholeBSDName(bsdName: cleanBsd, desc: desc)
+            let isSystemRuntime = snapshot?.systemRuntimeWholeDisks.contains(wholeDiskBsd) ?? false
             let childParts: [String]
             if includeVolumes, let mediaMap {
                 let isWhole = (desc[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? true
@@ -237,7 +261,8 @@ public enum DiskProbe {
                 childPartitionIDs: childParts,
                 mediaMap: mediaMap,
                 activeRecords: nil,
-                activeSysMounts: nil
+                activeSysMounts: nil,
+                isSystemRuntimeDisk: isSystemRuntime
             ) {
                 return diskInfo
             }
@@ -283,7 +308,35 @@ public enum DiskProbe {
         return desc
     }
 
-    private static func nativeMediaDescriptions() -> [String: [String: Any]]? {
+    private struct NativeMediaSnapshot {
+        let descriptions: [String: [String: Any]]
+        let systemRuntimeWholeDisks: Set<String>
+    }
+
+    private static func ancestorWholeDisks(for service: io_object_t) -> Set<String> {
+        var wholeDisks = Set<String>()
+        var current: io_object_t = service
+        IOObjectRetain(current)
+        for _ in 0..<12 {
+            var parent: io_object_t = 0
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            guard kr == KERN_SUCCESS, parent != 0 else { break }
+            current = parent
+            if let parentBSD = IORegistryEntryCreateCFProperty(
+                current,
+                kIOBSDNameKey as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String {
+                wholeDisks.insert(extractWholeDiskBSDName(parentBSD))
+            }
+        }
+        IOObjectRelease(current)
+        return wholeDisks
+    }
+
+    private static func nativeMediaSnapshot() -> NativeMediaSnapshot? {
         guard let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOMediaClass), &iter) == KERN_SUCCESS else {
@@ -292,6 +345,7 @@ public enum DiskProbe {
         defer { IOObjectRelease(iter) }
 
         var map: [String: [String: Any]] = [:]
+        var ancestorsByBSD: [String: Set<String>] = [:]
         var service = IOIteratorNext(iter)
         while service != 0 {
             defer {
@@ -309,9 +363,28 @@ public enum DiskProbe {
             if let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, cfName),
                let desc = DADiskCopyDescription(disk) as? [String: Any] {
                 map[cfName] = desc
+                ancestorsByBSD[cfName] = ancestorWholeDisks(for: service)
             }
         }
-        return map
+
+        // Identify macOS Cryptex, Xcode Simulator runtime, and Developer DDI disk images
+        // (both the synthesized APFS container and its backing physical store disk image).
+        var systemRuntimeWholeDisks = Set<String>()
+        for (bsdName, desc) in map {
+            let volPath = (desc[kDADiskDescriptionVolumePathKey as String] as? URL)?.path
+            if isSystemRuntimeMountPath(volPath) {
+                let ownWhole = nativeParentWholeBSDName(bsdName: bsdName, desc: desc)
+                systemRuntimeWholeDisks.insert(ownWhole)
+                if let ancestors = ancestorsByBSD[bsdName] {
+                    systemRuntimeWholeDisks.formUnion(ancestors)
+                }
+                if let wholeAncestors = ancestorsByBSD[ownWhole] {
+                    systemRuntimeWholeDisks.formUnion(wholeAncestors)
+                }
+            }
+        }
+
+        return NativeMediaSnapshot(descriptions: map, systemRuntimeWholeDisks: systemRuntimeWholeDisks)
     }
 
     private static func buildDiskInfoFromDA(
@@ -321,7 +394,8 @@ public enum DiskProbe {
         childPartitionIDs: [String],
         mediaMap: [String: [String: Any]]?,
         activeRecords: [MountRecord]?,
-        activeSysMounts: Set<String>?
+        activeSysMounts: Set<String>?,
+        isSystemRuntimeDisk: Bool = false
     ) -> DiskInfo? {
         let isWholeDisk = (desc[kDADiskDescriptionMediaWholeKey as String] as? Bool) ?? true
         let wholeDiskBsd = nativeParentWholeBSDName(bsdName: bsdName, desc: desc)
@@ -351,7 +425,7 @@ public enum DiskProbe {
             || upperContent == "7C3457EF-0000-11AA-AA11-00306543ECAC"
             || upperContent == "41504653-0000-11AA-AA11-00306543ECAC"
             || mediaName == "AppleAPFSMedia"
-        let isProtected = isInternal || isApfsContainer
+        let isProtected = isInternal || isApfsContainer || isSystemRuntimeDisk
 
         var volumes: [VolumeInfo] = []
         if includeVolumes {
@@ -555,7 +629,8 @@ public enum DiskProbe {
         let isDiskImage = (bus == "Disk Image") && !isInternal
         let content = (dict["Content"] as? String) ?? ""
         let isApfsContainer = content.lowercased().contains("apple_apfs") || (dict["APFSContainerReference"] != nil)
-        let isProtected = isInternal || isApfsContainer
+        let isSystemRuntimeDisk = isSystemRuntimeMountPath(dict["MountPoint"] as? String)
+        let isProtected = isInternal || isApfsContainer || isSystemRuntimeDisk
 
         var volumes: [VolumeInfo] = []
 
