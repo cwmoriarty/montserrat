@@ -1,8 +1,8 @@
 class Montserrat < Formula
   desc "Read/write ext2/3/4 and NTFS plus read-only Linux/Apple filesystems for macOS"
   homepage "https://monsterrat.app"
-  url "https://github.com/cwmoriarty/montserrat/releases/download/v2.1.1/montserrat-universal-v2.1.1.tar.gz"
-  sha256 "549e7a243c297f5b12e93b2ba3a6847bde8fc66798abe5cfa804c2e78adfc971"
+  url "https://github.com/cwmoriarty/montserrat/releases/download/v2.2.0/montserrat-universal-v2.2.0.tar.gz"
+  sha256 "d68f7bffb998cb4adcb2e9c5270e30e016958a98126b38ccbcbb3f98137c7c60"
   license "MIT"
 
   head do
@@ -27,6 +27,7 @@ class Montserrat < Formula
     (prefix/"FSKit").install Dir[src_root/"FSKit/*"]
     prefix.install src_root/"THIRD_PARTY_LICENSES.txt" if (src_root/"THIRD_PARTY_LICENSES.txt").exist?
     (prefix/"LICENSES").install Dir[src_root/"LICENSES/*"] if (src_root/"LICENSES").exist?
+    generate_completions_from_executable(bin/"montserrat", "completions")
   end
 
   def caveats
