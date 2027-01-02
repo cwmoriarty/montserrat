@@ -60,6 +60,33 @@ public struct UnlockedContainerSession: Codable, Sendable, Identifiable {
     public let readOnly: Bool
     public let innerFileSystem: String?
     public var mountedVolumePoint: String?
+    public var innerMountError: String?
+
+    public init(
+        id: String,
+        source: String,
+        containerKind: String,
+        volumeName: String,
+        mapperMountPoint: String,
+        virtualBlockPath: String,
+        pid: Int32,
+        readOnly: Bool,
+        innerFileSystem: String?,
+        mountedVolumePoint: String?,
+        innerMountError: String? = nil
+    ) {
+        self.id = id
+        self.source = source
+        self.containerKind = containerKind
+        self.volumeName = volumeName
+        self.mapperMountPoint = mapperMountPoint
+        self.virtualBlockPath = virtualBlockPath
+        self.pid = pid
+        self.readOnly = readOnly
+        self.innerFileSystem = innerFileSystem
+        self.mountedVolumePoint = mountedVolumePoint
+        self.innerMountError = innerMountError
+    }
 }
 
 private final class LUKSDecryptedReader: SuperblockReadable {
@@ -284,15 +311,26 @@ public final class ContainerManager: @unchecked Sendable {
         if readOnly { args.append("--ro") }
         args.append(contentsOf: [target, mapperBase.path])
 
+        let logFileURL = stateDir.appendingPathComponent("mapper-luks-\(shortID).log")
+        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        let logFH = try? FileHandle(forWritingTo: logFileURL)
+
         let stdinPipe = Pipe()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: mapperBin)
         proc.arguments = args
         proc.standardInput = stdinPipe
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardOutput = logFH ?? FileHandle.nullDevice
+        proc.standardError = logFH ?? FileHandle.nullDevice
 
-        try proc.run()
+        do {
+            try proc.run()
+        } catch {
+            try? logFH?.close()
+            try? FileManager.default.removeItem(at: mapperBase)
+            throw MontserratError.mountFailed(target, details: error.localizedDescription)
+        }
+        try? logFH?.close()
         if let passData = (passphrase + "\n").data(using: .utf8) {
             try? stdinPipe.fileHandleForWriting.write(contentsOf: passData)
         }
@@ -315,9 +353,10 @@ public final class ContainerManager: @unchecked Sendable {
         }
 
         guard ready else {
-            if proc.isRunning { proc.terminate() }
+            Self.terminateProcessBounded(proc)
             try? FileManager.default.removeItem(at: mapperBase)
-            throw MontserratError.mountFailed(target, details: "Timed out waiting for montserrat-mapper to expose decrypted block device.")
+            let suffix = Self.readMapperLogTail(at: logFileURL)
+            throw MontserratError.mountFailed(target, details: "Failed to expose decrypted LUKS block device.\(suffix)")
         }
 
         var session = UnlockedContainerSession(
@@ -335,8 +374,11 @@ public final class ContainerManager: @unchecked Sendable {
 
         if mountInnerVolume, let inner = innerProbe, inner.fileSystem.isMountableByMontserrat {
             let mntReq = MountRequest(target: virtualPath, readOnly: readOnly || inner.fileSystem.isReadOnlySupported)
-            if let mntRec = try? MountManager.shared.mount(mntReq) {
+            do {
+                let mntRec = try MountManager.shared.mount(mntReq)
                 session.mountedVolumePoint = mntRec.mountPoint
+            } catch {
+                session.innerMountError = error.localizedDescription
             }
         }
 
@@ -424,6 +466,7 @@ public final class ContainerManager: @unchecked Sendable {
 
         let owner = MountManager.defaultConsoleOwner()
         var activated: [UnlockedContainerSession] = []
+        var lastMapperError: String? = nil
 
         for lv in selectedLVs {
             let sessionID = "lvm-\(vg.vgName)-\(lv.name)"
@@ -442,13 +485,25 @@ public final class ContainerManager: @unchecked Sendable {
             if readOnly { args.append("--ro") }
             args.append(contentsOf: [target, mapperBase.path])
 
+            let logFileURL = stateDir.appendingPathComponent("mapper-\(sessionID).log")
+            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+            let logFH = try? FileHandle(forWritingTo: logFileURL)
+
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: mapperBin)
             proc.arguments = args
             proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try proc.run()
+            proc.standardOutput = logFH ?? FileHandle.nullDevice
+            proc.standardError = logFH ?? FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                try? logFH?.close()
+                try? FileManager.default.removeItem(at: mapperBase)
+                lastMapperError = error.localizedDescription
+                continue
+            }
+            try? logFH?.close()
 
             let virtualPath = mapperBase.appendingPathComponent(rawFileName).path
             let deadline = Date().addingTimeInterval(15.0)
@@ -464,8 +519,10 @@ public final class ContainerManager: @unchecked Sendable {
                 pollDelay = min(pollDelay * 2.0, 0.15)
             }
             guard ready else {
-                if proc.isRunning { proc.terminate() }
+                Self.terminateProcessBounded(proc)
                 try? FileManager.default.removeItem(at: mapperBase)
+                let suffix = Self.readMapperLogTail(at: logFileURL)
+                lastMapperError = "Failed to activate LV '\(lv.name)'.\(suffix)"
                 continue
             }
 
@@ -484,13 +541,20 @@ public final class ContainerManager: @unchecked Sendable {
 
             if mountVolumes, let innerProbe = SuperblockProbe.probe(path: virtualPath), innerProbe.fileSystem.isMountableByMontserrat {
                 let req = MountRequest(target: virtualPath, readOnly: readOnly || innerProbe.fileSystem.isReadOnlySupported)
-                if let rec = try? MountManager.shared.mount(req) {
+                do {
+                    let rec = try MountManager.shared.mount(req)
                     session.mountedVolumePoint = rec.mountPoint
+                } catch {
+                    session.innerMountError = error.localizedDescription
                 }
             }
 
             saveSession(session)
             activated.append(session)
+        }
+
+        if activated.isEmpty, let lastMapperError {
+            throw MontserratError.mountFailed(target, details: lastMapperError)
         }
 
         return activated
@@ -558,13 +622,24 @@ public final class ContainerManager: @unchecked Sendable {
         args.append(contentsOf: pvPaths)
         args.append(mapperBase.path)
 
+        let logFileURL = stateDir.appendingPathComponent("mapper-\(sessionID).log")
+        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        let logFH = try? FileHandle(forWritingTo: logFileURL)
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: mapperBin)
         proc.arguments = args
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        proc.standardOutput = logFH ?? FileHandle.nullDevice
+        proc.standardError = logFH ?? FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            try? logFH?.close()
+            try? FileManager.default.removeItem(at: mapperBase)
+            throw MontserratError.mountFailed(pvPaths[0], details: error.localizedDescription)
+        }
+        try? logFH?.close()
 
         let virtualPath = mapperBase.appendingPathComponent(rawFileName).path
         let deadline = Date().addingTimeInterval(15.0)
@@ -580,9 +655,10 @@ public final class ContainerManager: @unchecked Sendable {
             pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
-            if proc.isRunning { proc.terminate() }
+            Self.terminateProcessBounded(proc)
             try? FileManager.default.removeItem(at: mapperBase)
-            throw MontserratError.mountFailed(pvPaths[0], details: "Timed out waiting for multi-PV LVM2 mapper.")
+            let suffix = Self.readMapperLogTail(at: logFileURL)
+            throw MontserratError.mountFailed(pvPaths[0], details: "Failed to start multi-PV LVM2 mapper.\(suffix)")
         }
 
         var session = UnlockedContainerSession(
@@ -600,8 +676,11 @@ public final class ContainerManager: @unchecked Sendable {
 
         if mountVolumes, let inner = innerProbe, inner.fileSystem.isMountableByMontserrat {
             let req = MountRequest(target: virtualPath, readOnly: readOnly || inner.fileSystem.isReadOnlySupported)
-            if let rec = try? MountManager.shared.mount(req) {
+            do {
+                let rec = try MountManager.shared.mount(req)
                 session.mountedVolumePoint = rec.mountPoint
+            } catch {
+                session.innerMountError = error.localizedDescription
             }
         }
         saveSession(session)
@@ -689,13 +768,24 @@ public final class ContainerManager: @unchecked Sendable {
         args.append(contentsOf: memberPaths)
         args.append(mapperBase.path)
 
+        let logFileURL = stateDir.appendingPathComponent("mapper-\(sessionID).log")
+        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        let logFH = try? FileHandle(forWritingTo: logFileURL)
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: mapperBin)
         proc.arguments = args
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        proc.standardOutput = logFH ?? FileHandle.nullDevice
+        proc.standardError = logFH ?? FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            try? logFH?.close()
+            try? FileManager.default.removeItem(at: mapperBase)
+            throw MontserratError.mountFailed(memberPaths[0], details: error.localizedDescription)
+        }
+        try? logFH?.close()
 
         let virtualPath = mapperBase.appendingPathComponent(rawName).path
         let deadline = Date().addingTimeInterval(15.0)
@@ -711,9 +801,10 @@ public final class ContainerManager: @unchecked Sendable {
             pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
-            if proc.isRunning { proc.terminate() }
+            Self.terminateProcessBounded(proc)
             try? FileManager.default.removeItem(at: mapperBase)
-            throw MontserratError.mountFailed(memberPaths[0], details: "Timed out waiting for mdadm RAID mapper.")
+            let suffix = Self.readMapperLogTail(at: logFileURL)
+            throw MontserratError.mountFailed(memberPaths[0], details: "Failed to start mdadm RAID mapper.\(suffix)")
         }
 
         let kindTag = summary.degraded ? "RAID-\(summary.level) (Degraded)" : "RAID-\(summary.level)"
@@ -732,12 +823,39 @@ public final class ContainerManager: @unchecked Sendable {
 
         if mountInnerVolume, let inner = summary.innerProbe, inner.fileSystem.isMountableByMontserrat {
             let req = MountRequest(target: virtualPath, readOnly: true)
-            if let rec = try? MountManager.shared.mount(req) {
+            do {
+                let rec = try MountManager.shared.mount(req)
                 session.mountedVolumePoint = rec.mountPoint
+            } catch {
+                session.innerMountError = error.localizedDescription
             }
         }
         saveSession(session)
         return session
+    }
+
+    /// Terminates a child process with a bounded SIGTERM -> SIGKILL escalation so helpers never hang.
+    public static func terminateProcessBounded(_ proc: Process, timeout: TimeInterval = 2.0) {
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning && pid > 1 {
+            #if canImport(Darwin)
+            kill(pid, SIGKILL)
+            #endif
+        }
+    }
+
+    internal static func readMapperLogTail(at url: URL, maxChars: Int = 400) -> String {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let tail = trimmed.count > maxChars ? String(trimmed.suffix(maxChars)) : trimmed
+        return " Log: \(tail)"
     }
 
     public func registerExternalSession(_ session: UnlockedContainerSession) {
@@ -807,18 +925,18 @@ public final class ContainerManager: @unchecked Sendable {
             if MountTable.isMountPoint(canonMapper) {
                 SyncManager.shared.flushBarrier(mountPoint: session.mapperMountPoint)
                 var unmountOK = false
-                if let graceful = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", session.mapperMountPoint]),
+                if let graceful = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", session.mapperMountPoint], timeout: 20.0),
                    graceful.isSuccess || !MountTable.isMountPoint(canonMapper) {
                     unmountOK = true
                 }
                 if !unmountOK {
-                    let forced = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", session.mapperMountPoint])
+                    let forced = try? CommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", "force", session.mapperMountPoint], timeout: 20.0)
                     if forced?.isSuccess == true || !MountTable.isMountPoint(canonMapper) {
                         unmountOK = true
                     }
                 }
                 if !unmountOK {
-                    let umountRes = try? CommandRunner.run("/sbin/umount", arguments: ["-f", session.mapperMountPoint])
+                    let umountRes = try? CommandRunner.run("/sbin/umount", arguments: ["-f", session.mapperMountPoint], timeout: 20.0)
                     if umountRes?.isSuccess == true || !MountTable.isMountPoint(canonMapper) {
                         unmountOK = true
                     }

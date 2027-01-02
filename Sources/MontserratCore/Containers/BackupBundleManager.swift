@@ -362,10 +362,7 @@ public final class BackupBundleManager: @unchecked Sendable {
                 pollDelay = min(pollDelay * 2.0, 0.15)
             }
             guard mounted else {
-                if proc.isRunning {
-                    proc.terminate()
-                    proc.waitUntilExit()
-                }
+                ContainerManager.terminateProcessBounded(proc)
                 if createdDest && !MountTable.isMountPoint(destURL.path) {
                     let contents = (try? FileManager.default.contentsOfDirectory(atPath: destURL.path)) ?? []
                     if contents.isEmpty {
@@ -407,14 +404,25 @@ public final class BackupBundleManager: @unchecked Sendable {
         if password != nil { args.append("--passphrase-stdin") }
         args.append(contentsOf: [target, mapperBase.path])
 
+        let logFileURL = stateDir.appendingPathComponent("mapper-bundle-\(shortID).log")
+        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+        let logFH = try? FileHandle(forWritingTo: logFileURL)
+
         let stdinPipe = Pipe()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: mapperBin)
         proc.arguments = args
         proc.standardInput = (password != nil) ? stdinPipe : FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        proc.standardOutput = logFH ?? FileHandle.nullDevice
+        proc.standardError = logFH ?? FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            try? logFH?.close()
+            try? FileManager.default.removeItem(at: mapperBase)
+            throw MontserratError.mountFailed(target, details: error.localizedDescription)
+        }
+        try? logFH?.close()
 
         if let password, let pwData = (password + "\n").data(using: .utf8) {
             try? stdinPipe.fileHandleForWriting.write(contentsOf: pwData)
@@ -435,9 +443,10 @@ public final class BackupBundleManager: @unchecked Sendable {
             pollDelay = min(pollDelay * 2.0, 0.15)
         }
         guard ready else {
-            if proc.isRunning { proc.terminate() }
+            ContainerManager.terminateProcessBounded(proc)
             try? FileManager.default.removeItem(at: mapperBase)
-            throw MontserratError.mountFailed(target, details: "Timed out waiting for montserrat-mapper sparsebundle stream.")
+            let suffix = ContainerManager.readMapperLogTail(at: logFileURL)
+            throw MontserratError.mountFailed(target, details: "Failed to start montserrat-mapper sparsebundle stream.\(suffix)")
         }
 
         let innerProbe = SuperblockProbe.probe(path: virtualPath)
@@ -455,8 +464,11 @@ public final class BackupBundleManager: @unchecked Sendable {
         )
         if let inner = innerProbe, inner.fileSystem.isMountableByMontserrat {
             let mntReq = MountRequest(target: virtualPath, readOnly: true, mountPoint: mountPoint)
-            if let rec = try? MountManager.shared.mount(mntReq) {
+            do {
+                let rec = try MountManager.shared.mount(mntReq)
                 session.mountedVolumePoint = rec.mountPoint
+            } catch {
+                session.innerMountError = error.localizedDescription
             }
         }
         ContainerManager.shared.registerExternalSession(session)

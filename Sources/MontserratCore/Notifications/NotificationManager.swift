@@ -107,18 +107,7 @@ public final class NotificationManager: @unchecked Sendable {
         guard !PrivilegeManager.isRoot else { return }
         let args = appleScriptArguments(title: title, body: body)
         appleScriptQueue.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = args
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                // Best-effort notification delivery
-            }
+            _ = try? CommandRunner.run("/usr/bin/osascript", arguments: args, timeout: 5.0)
         }
     }
 }

@@ -165,6 +165,29 @@ $ICON_PLIST_ENTRY
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Disk Image</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>img</string>
+                <string>raw</string>
+                <string>iso</string>
+                <string>squashfs</string>
+                <string>erofs</string>
+                <string>dmg</string>
+                <string>sparsebundle</string>
+                <string>backupbundle</string>
+                <string>sparseimage</string>
+            </array>
+        </dict>
+    </array>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Chris Moriarty. MIT License (bundled engines GPL-2.0 / MIT).</string>
 </dict>

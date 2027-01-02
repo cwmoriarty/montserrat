@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import MontserratCore
 
 private extension Color {
@@ -27,6 +28,13 @@ struct DiskMenuView: View {
     @State private var showingPoolSheet = false
     @State private var poolSheetKind: FileSystemKind? = nil
     @State private var selectedPoolDevices: Set<String> = []
+    @State private var inspectedVolume: VolumeInfo? = nil
+    @State private var inspectedDiskName = ""
+    @State private var isDropTargeted = false
+
+    private var activeTotalCount: Int {
+        model.activeMounts.count + model.containerSessions.count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -60,13 +68,24 @@ struct DiskMenuView: View {
 
                 Spacer()
 
+                if activeTotalCount >= 2 {
+                    Button("Unmount All") {
+                        model.unmountAll()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .medium))
+                    .disabled(model.isBusy("__unmount_all__"))
+                }
+
                 Button(action: { model.refresh() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Refresh disk list")
+                .keyboardShortcut("r", modifiers: .command)
+                .help("Refresh disk list (⌘R)")
                 .accessibilityLabel("Refresh disk list")
             }
             .padding(.horizontal, 16)
@@ -98,6 +117,9 @@ struct DiskMenuView: View {
                 Spacer()
 
                 Menu("Mount...") {
+                    Button("Mount Disk Image...") {
+                        model.chooseAndMountDiskImage()
+                    }
                     Button("Mount Backup...") {
                         model.chooseAndMountBackupBundle()
                     }
@@ -111,7 +133,7 @@ struct DiskMenuView: View {
                 .controlSize(.mini)
                 .font(.system(size: 10))
                 .fixedSize()
-                .help("Mount a backup bundle, disk image, or multi-disk OpenZFS/Btrfs pool")
+                .help("Mount a disk image, backup bundle, or multi-disk pool")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -286,6 +308,10 @@ struct DiskMenuView: View {
                                     initial.insert("/dev/\(bsd)")
                                     selectedPoolDevices = initial
                                     showingPoolSheet = true
+                                },
+                                onInspect: { vol in
+                                    inspectedDiskName = disk.name
+                                    inspectedVolume = vol
                                 }
                             )
                         }
@@ -321,6 +347,7 @@ struct DiskMenuView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
+                .keyboardShortcut(",", modifiers: .command)
 
                 Text("•")
                     .font(.system(size: 9))
@@ -332,6 +359,7 @@ struct DiskMenuView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
+                .keyboardShortcut("l", modifiers: .command)
 
                 Text("•")
                     .font(.system(size: 9))
@@ -343,11 +371,58 @@ struct DiskMenuView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
+                .keyboardShortcut("q", modifiers: .command)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .frame(width: 400)
+        .frame(width: 416)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.montserratAccent, lineWidth: isDropTargeted ? 2 : 0)
+                .padding(2)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            for provider in providers {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let resolvedURL: URL?
+                    if let data = item as? Data {
+                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let url = item as? URL {
+                        resolvedURL = url
+                    } else if let str = item as? String {
+                        resolvedURL = URL(string: str)
+                    } else {
+                        resolvedURL = nil
+                    }
+                    if let url = resolvedURL, url.isFileURL {
+                        Task { @MainActor in
+                            model.handleIncomingFileURLs([url])
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        .onChange(of: model.pendingLUKSFileTarget) { newTarget in
+            if let path = newTarget {
+                luksTarget = path
+                luksPassphrase = ""
+                showingLUKSSheet = true
+                model.pendingLUKSFileTarget = nil
+            }
+        }
+        .sheet(item: $inspectedVolume) { vol in
+            VolumeDetailSheet(
+                vol: vol,
+                diskName: inspectedDiskName,
+                stats: vol.effectiveMountPoint.flatMap { model.volumeStatsByMountPoint[$0] },
+                onCopy: { text, label in model.copyToClipboard(text, label: label) },
+                onOpenFinder: { path in model.openMountPoint(path) },
+                onOpenTerminal: { path in model.openInTerminal(path) },
+                onClose: { inspectedVolume = nil }
+            )
+        }
         .alert("Check and Repair Volume?", isPresented: $showingRepairConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Check and Repair", role: .destructive) {
@@ -519,20 +594,58 @@ struct DiskCard: View {
     let onUnlockLUKS: (String) -> Void
     let onRequestRepair: (String) -> Void
     let onMountPool: (String, FileSystemKind) -> Void
+    let onInspect: (VolumeInfo) -> Void
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    private var connectionBadge: String? {
+        guard let raw = disk.connection?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("thunderbolt") { return "TB" }
+        if lower.contains("disk image") { return "IMG" }
+        if lower.contains("usb") { return "USB" }
+        if lower.contains("nvme") { return "NVMe" }
+        if lower.contains("sata") { return "SATA" }
+        return raw.uppercased()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "externaldrive")
+            HStack(spacing: 6) {
+                Image(systemName: disk.isDiskImage ? "doc.zipper" : "externaldrive")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.secondary)
 
                 Text(disk.name)
                     .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
 
                 Text(disk.bsdName)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(.secondary)
+
+                if disk.size > 0 {
+                    Text(Self.byteFormatter.string(fromByteCount: Int64(min(disk.size, UInt64(Int64.max)))))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                if let bus = connectionBadge {
+                    Text(bus)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color(NSColor.quaternaryLabelColor))
+                        .cornerRadius(3)
+                }
 
                 Spacer()
 
@@ -552,7 +665,8 @@ struct DiskCard: View {
                     onFormat: { onFormat(vol.bsdName) },
                     onUnlockLUKS: { onUnlockLUKS(vol.bsdName) },
                     onRequestRepair: { onRequestRepair(vol.bsdName) },
-                    onMountPool: { onMountPool(vol.bsdName, vol.fileSystem.kind) }
+                    onMountPool: { onMountPool(vol.bsdName, vol.fileSystem.kind) },
+                    onInspect: { onInspect(vol) }
                 )
             }
         }
@@ -573,6 +687,7 @@ struct VolumeRow: View {
     let onUnlockLUKS: () -> Void
     let onRequestRepair: () -> Void
     let onMountPool: () -> Void
+    let onInspect: () -> Void
 
     private static let byteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
@@ -609,280 +724,481 @@ struct VolumeRow: View {
         (vol.effectiveMountPoint.map { model.isBusy($0) } ?? false)
     }
 
+    private var mountedStats: MountedVolumeStats? {
+        vol.effectiveMountPoint.flatMap { model.volumeStatsByMountPoint[$0] }
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(vol.isMounted ? Color.montserratAccent : Color.secondary.opacity(0.35))
-                .frame(width: 6, height: 6)
-                .accessibilityLabel(vol.isMounted ? "Mounted" : "Not mounted")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(vol.isMounted ? Color.montserratAccent : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                    .accessibilityLabel(vol.isMounted ? "Mounted" : "Not mounted")
 
-            Text(vol.fileSystem.label ?? vol.bsdName)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-
-            Text(badgeText)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(Color(NSColor.quaternaryLabelColor))
-                .cornerRadius(3)
-
-            if vol.size > 0 {
-                Text(Self.byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max)))))
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(.secondary)
+                Text(vol.fileSystem.label ?? vol.bsdName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.primary)
                     .lineLimit(1)
-            }
 
-            if needsCheckBadge {
-                Text("CHECK")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 3)
+                Text(badgeText)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
                     .padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.14))
+                    .background(Color(NSColor.quaternaryLabelColor))
                     .cornerRadius(3)
-                    .help(vol.fileSystem.state.description)
-            }
 
-            Spacer()
+                if vol.isMounted, let stats = mountedStats {
+                    if let engine = stats.engineBadge {
+                        Text(engine)
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.montserratAccent)
+                            .padding(.horizontal, 3)
+                            .padding(.vertical, 1)
+                            .background(Color.montserratAccent.opacity(0.14))
+                            .cornerRadius(3)
+                    }
+                    Text(stats.readOnly ? "RO" : "RW")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1)
+                        .background(Color(NSColor.quaternaryLabelColor))
+                        .cornerRadius(3)
+                } else if vol.size > 0 {
+                    Text(Self.byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max)))))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
 
-            if rowIsBusy {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.75)
-            }
+                if needsCheckBadge {
+                    Text("CHECK")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.14))
+                        .cornerRadius(3)
+                        .help(vol.fileSystem.state.description)
+                }
 
-            if vol.isMounted {
-                if let mnt = vol.effectiveMountPoint {
-                    Button("Open") {
-                        model.openMountPoint(mnt)
+                Spacer()
+
+                if rowIsBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                }
+
+                if vol.isMounted {
+                    if let mnt = vol.effectiveMountPoint {
+                        Button("Open") {
+                            model.openMountPoint(mnt)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .font(.system(size: 10, weight: .medium))
+                    }
+
+                    Button("Unmount") {
+                        model.unmount(target: vol.effectiveMountPoint ?? devPath)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .font(.system(size: 10, weight: .medium))
-                }
+                    .disabled(rowIsBusy)
 
-                Button("Unmount") {
-                    model.unmount(target: vol.effectiveMountPoint ?? devPath)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .medium))
-                .disabled(rowIsBusy)
-            } else if vol.fileSystem.kind.isSupportedByMontserrat {
-                Button("Mount") {
-                    model.mount(target: devPath, readOnly: false)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.montserratAccent)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-                .disabled(rowIsBusy)
+                    Menu {
+                        if let mnt = vol.effectiveMountPoint {
+                            Button("Open in Terminal") {
+                                model.openInTerminal(mnt)
+                            }
+                            Button("Copy Mount Path") {
+                                model.copyToClipboard(mnt, label: "mount path")
+                            }
+                            Divider()
+                        }
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .accessibilityLabel("More Actions")
+                } else if vol.fileSystem.kind.isSupportedByMontserrat {
+                    Button("Mount") {
+                        model.mount(target: devPath, readOnly: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .disabled(rowIsBusy)
 
-                Menu {
+                    Menu {
+                        Button("Mount Read-Only") {
+                            model.mount(target: devPath, readOnly: true)
+                        }
+                        if isUnverifiedLinuxGPT {
+                            Button("Unlock LUKS...") {
+                                onUnlockLUKS()
+                            }
+                        }
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                        Divider()
+                        Button("Check (Read-Only)") {
+                            model.checkReadOnly(target: devPath)
+                        }
+                        Button("Check and Repair...") {
+                            onRequestRepair()
+                        }
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
+                        }
+                        if model.photoRecNGPath != nil {
+                            Button("Carve Files (PhotoRec-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
+                            }
+                        }
+                        Divider()
+                        Button("Format...") {
+                            onFormat()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
+                } else if vol.fileSystem.kind.isReadOnlySupported {
                     Button("Mount Read-Only") {
                         model.mount(target: devPath, readOnly: true)
                     }
-                    if isUnverifiedLinuxGPT {
-                        Button("Unlock LUKS...") {
-                            onUnlockLUKS()
-                        }
-                    }
-                    Button("Check (Read-Only)") {
-                        model.checkReadOnly(target: devPath)
-                    }
-                    Button("Check and Repair...") {
-                        onRequestRepair()
-                    }
-                    if model.testDiskNGPath != nil {
-                        Divider()
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
-                        }
-                    }
-                    if model.photoRecNGPath != nil {
-                        Button("Carve Files (PhotoRec-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
-                        }
-                    }
-                    Divider()
-                    Button("Format...") {
-                        onFormat()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
-            } else if vol.fileSystem.kind.isReadOnlySupported {
-                Button("Mount Read-Only") {
-                    model.mount(target: devPath, readOnly: true)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-                .disabled(rowIsBusy)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .disabled(rowIsBusy)
 
-                Menu {
-                    if vol.fileSystem.kind == .zfs {
-                        Button("Mount ZFS Pool...") {
-                            onMountPool()
+                    Menu {
+                        if vol.fileSystem.kind == .zfs {
+                            Button("Mount ZFS Pool...") {
+                                onMountPool()
+                            }
+                            Divider()
+                        } else if vol.fileSystem.kind == .btrfs {
+                            Button("Mount Btrfs Pool...") {
+                                onMountPool()
+                            }
+                            Divider()
+                        }
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
+                        }
+                        if model.photoRecNGPath != nil {
+                            Button("Carve Files (PhotoRec-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
+                            }
                         }
                         Divider()
-                    } else if vol.fileSystem.kind == .btrfs {
-                        Button("Mount Btrfs Pool...") {
-                            onMountPool()
+                        Button("Format...") {
+                            onFormat()
                         }
-                        Divider()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
-                        }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
+                } else if vol.fileSystem.kind == .luks1 || vol.fileSystem.kind == .luks2 {
+                    Button("Unlock...") {
+                        onUnlockLUKS()
                     }
-                    if model.photoRecNGPath != nil {
-                        Button("Carve Files (PhotoRec-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
-                        }
-                    }
-                    if model.testDiskNGPath != nil || model.photoRecNGPath != nil {
-                        Divider()
-                    }
-                    Button("Format...") {
-                        onFormat()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
-            } else if vol.fileSystem.kind == .luks1 || vol.fileSystem.kind == .luks2 {
-                Button("Unlock...") {
-                    onUnlockLUKS()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.montserratAccent)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-                .disabled(rowIsBusy)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .disabled(rowIsBusy)
 
-                Menu {
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                    Menu {
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
                         }
                         Divider()
+                        Button("Format...") {
+                            onFormat()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    Button("Format...") {
-                        onFormat()
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
+                } else if vol.fileSystem.kind == .lvm2 {
+                    Button("Activate VG") {
+                        model.activateLVM2(target: devPath)
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
-            } else if vol.fileSystem.kind == .lvm2 {
-                Button("Activate VG") {
-                    model.activateLVM2(target: devPath)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.montserratAccent)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-                .disabled(rowIsBusy)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .disabled(rowIsBusy)
 
-                Menu {
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                    Menu {
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
                         }
                         Divider()
+                        Button("Format...") {
+                            onFormat()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    Button("Format...") {
-                        onFormat()
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
+                } else if vol.fileSystem.kind == .linuxRaid {
+                    Button("Assemble RAID") {
+                        model.assembleRAID(target: devPath)
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
-            } else if vol.fileSystem.kind == .linuxRaid {
-                Button("Assemble RAID") {
-                    model.assembleRAID(target: devPath)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.montserratAccent)
-                .controlSize(.mini)
-                .font(.system(size: 10, weight: .semibold))
-                .disabled(rowIsBusy)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .controlSize(.mini)
+                    .font(.system(size: 10, weight: .semibold))
+                    .disabled(rowIsBusy)
 
-                Menu {
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                    Menu {
+                        Button("Inspect...") {
+                            onInspect()
+                        }
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
                         }
                         Divider()
+                        Button("Format...") {
+                            onFormat()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    Button("Format...") {
-                        onFormat()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
-            } else {
-                Text(vol.fileSystem.kind.isContainer ? "Container" : "Detected")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
+                } else {
+                    Text(vol.fileSystem.kind.isContainer ? "Container" : "Detected")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
 
-                Menu {
-                    if model.testDiskNGPath != nil {
-                        Button("Recover Partition (TestDisk-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                    Menu {
+                        Button("Inspect...") {
+                            onInspect()
                         }
-                    }
-                    if model.photoRecNGPath != nil {
-                        Button("Carve Files (PhotoRec-NG)") {
-                            model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
+                        if model.testDiskNGPath != nil {
+                            Divider()
+                            Button("Recover Partition (TestDisk-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: false)
+                            }
                         }
-                    }
-                    if model.testDiskNGPath != nil || model.photoRecNGPath != nil {
+                        if model.photoRecNGPath != nil {
+                            Button("Carve Files (PhotoRec-NG)") {
+                                model.openInTestDiskNG(target: devPath, preferPhotoRec: true)
+                            }
+                        }
                         Divider()
+                        Button("Format...") {
+                            onFormat()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    Button("Format...") {
-                        onFormat()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .medium))
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 14)
+                    .disabled(rowIsBusy)
+                    .accessibilityLabel("More Actions")
                 }
-                .menuStyle(.borderlessButton)
-                .frame(width: 14)
-                .disabled(rowIsBusy)
-                .accessibilityLabel("More Actions")
+            }
+
+            if vol.isMounted, let stats = mountedStats, stats.totalBytes > 0 {
+                HStack(spacing: 8) {
+                    ProgressView(value: stats.usedFraction)
+                        .tint(.montserratAccent)
+                        .controlSize(.mini)
+                        .frame(maxWidth: 110)
+
+                    let freeText = Self.byteFormatter.string(fromByteCount: Int64(min(stats.availableBytes, UInt64(Int64.max))))
+                    let totalText = Self.byteFormatter.string(fromByteCount: Int64(min(stats.totalBytes, UInt64(Int64.max))))
+                    Text("\(freeText) free of \(totalText)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 12)
             }
         }
         .padding(.leading, 8)
         .padding(.vertical, 2)
+    }
+}
+
+struct VolumeDetailSheet: View {
+    let vol: VolumeInfo
+    let diskName: String
+    let stats: MountedVolumeStats?
+    let onCopy: (String, String) -> Void
+    let onOpenFinder: (String) -> Void
+    let onOpenTerminal: (String) -> Void
+    let onClose: () -> Void
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "internaldrive")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.montserratAccent)
+                Text(vol.fileSystem.label ?? vol.bsdName)
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(vol.fileSystem.kind.displayName.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color(NSColor.quaternaryLabelColor))
+                    .cornerRadius(4)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                detailRow(label: "Device", value: "/dev/\(vol.bsdName)", copyLabel: "device path")
+                detailRow(label: "Disk", value: "\(diskName) (\(vol.wholeDiskBSDName))")
+                detailRow(label: "Filesystem", value: vol.fileSystem.kind.displayName + (vol.fileSystem.isVerified ? "" : " (unverified)"))
+                detailRow(label: "State", value: vol.fileSystem.state.description)
+                if vol.size > 0 {
+                    detailRow(label: "Size", value: Self.byteFormatter.string(fromByteCount: Int64(min(vol.size, UInt64(Int64.max)))))
+                }
+                if let stats, stats.totalBytes > 0 {
+                    let freeStr = Self.byteFormatter.string(fromByteCount: Int64(min(stats.availableBytes, UInt64(Int64.max))))
+                    let totalStr = Self.byteFormatter.string(fromByteCount: Int64(min(stats.totalBytes, UInt64(Int64.max))))
+                    detailRow(label: "Capacity", value: "\(freeStr) free of \(totalStr)")
+                    let modeStr = stats.readOnly ? "Read-Only" : "Read-Write"
+                    if let engine = stats.engineBadge {
+                        detailRow(label: "Mount", value: "\(engine) • \(modeStr)")
+                    } else {
+                        detailRow(label: "Mount", value: modeStr)
+                    }
+                }
+                if let mnt = vol.effectiveMountPoint {
+                    detailRow(label: "Path", value: mnt, copyLabel: "mount path")
+                }
+                if let uuid = vol.fileSystem.uuid ?? vol.partitionUUID, !uuid.isEmpty {
+                    detailRow(label: "UUID", value: uuid, copyLabel: "UUID")
+                }
+                if let pType = vol.partitionType, !pType.isEmpty {
+                    detailRow(label: "Partition", value: pType)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if let mnt = vol.effectiveMountPoint {
+                    Button("Finder") {
+                        onOpenFinder(mnt)
+                    }
+                    .controlSize(.small)
+
+                    Button("Terminal") {
+                        onOpenTerminal(mnt)
+                    }
+                    .controlSize(.small)
+                }
+                Spacer()
+                Button("Done", action: onClose)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.montserratAccent)
+                    .keyboardShortcut(.defaultAction)
+                    .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
+    }
+
+    @ViewBuilder
+    private func detailRow(label: String, value: String, copyLabel: String? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.secondary)
+                .frame(width: 72, alignment: .trailing)
+
+            Text(value)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.primary)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let copyLabel {
+                Button(action: { onCopy(value, copyLabel) }) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy \(copyLabel)")
+                .accessibilityLabel("Copy \(copyLabel)")
+            }
+        }
     }
 }
 
@@ -1301,6 +1617,13 @@ struct WelcomeSetupView: View {
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.launchAtLoginEnabled },
                     set: { model.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+
+                Toggle("Open in Finder on mount", isOn: Binding(
+                    get: { model.revealInFinderOnMount },
+                    set: { model.setRevealInFinderOnMount($0) }
                 ))
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))

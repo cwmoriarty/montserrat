@@ -49,6 +49,8 @@ struct MontserratCLI {
                 try handleCleanupLegacyDaemon()
             case "doctor":
                 try handleDoctor(args: subArgs)
+            case "completions":
+                handleCompletions(args: subArgs)
             case "engines":
                 handleEngines()
             case "install-fuse-t":
@@ -78,8 +80,8 @@ struct MontserratCLI {
           list [--all] [--json]            List external disks and partitions (--all: include internal)
           probe <disk|file> [--json]       Inspect superblock across 40+ filesystems and containers
           mount <disk|file> [options]      Mount ext2/3/4 or NTFS RW, or XFS/Btrfs/ZFS/HFS+/archival RO
-          unmount <disk|mountpoint>        Unmount cleanly and flush cache buffers
-          eject <disk>                     Unmount all partitions and eject the disk safely
+          unmount <disk|mountpoint|--all>  Unmount cleanly and flush cache buffers (--all: unmount all)
+          eject <disk|--all>               Unmount all partitions and eject disk safely (--all: all external)
           status [--json]                  Show volumes currently mounted by Montserrat
           check <disk|file> [--force]      Read-only filesystem consistency check (ext2/3/4, NTFS)
           repair <disk|file> [--force]     Repair filesystem errors (ext2/3/4, NTFS)
@@ -91,6 +93,7 @@ struct MontserratCLI {
           recover <disk|file> [options]    Generate diagnostics and launch TestDisk-NG / PhotoRec-NG
           cleanup-daemon                   Remove any legacy v1.x montserratd LaunchDaemon
           doctor [--json]                  Check system readiness, FSKit, FUSE-T, and engines
+          completions <zsh|bash|fish>      Print shell completion script
           engines                          Check status and paths of filesystem engines
           install-fuse-t                   Install bundled FUSE-T runtime package
 
@@ -348,12 +351,42 @@ struct MontserratCLI {
     }
 
     static func handleUnmount(args: [String]) throws {
+        let force = args.contains("--force") || args.contains("-f")
+        if args.contains("--all") || args.contains("-a") {
+            let mounts = MountManager.shared.activeMounts()
+            let sessions = ContainerManager.shared.activeSessions()
+            if mounts.isEmpty && sessions.isEmpty {
+                print("No active Montserrat mounts or container sessions.")
+                return
+            }
+            var failures: [String] = []
+            for session in sessions {
+                do {
+                    try ContainerManager.shared.closeContainer(targetOrID: session.id)
+                    print("Closed \(session.containerKind) session \(session.volumeName).")
+                } catch {
+                    failures.append("\(session.volumeName): \(error.localizedDescription)")
+                }
+            }
+            for rec in MountManager.shared.activeMounts() {
+                do {
+                    try MountManager.shared.unmount(target: rec.mountPoint, force: force)
+                    print("Unmounted \(rec.mountPoint).")
+                } catch {
+                    failures.append("\(rec.mountPoint): \(error.localizedDescription)")
+                }
+            }
+            if !failures.isEmpty {
+                throw MontserratError.unmountFailed("--all", details: failures.joined(separator: "; "))
+            }
+            return
+        }
+
         guard let rawTarget = extractPositionals(from: args).first else {
-            print("Usage: montserrat unmount <disk|mountpoint> [--force]")
+            print("Usage: montserrat unmount <disk|mountpoint|--all> [--force]")
             exit(1)
         }
         let target = DiskProbe.normalizeTargetPath(rawTarget)
-        let force = args.contains("--force") || args.contains("-f")
 
         print("Unmounting \(target)...")
         try MountManager.shared.unmount(target: target, force: force)
@@ -361,8 +394,29 @@ struct MontserratCLI {
     }
 
     static func handleEject(args: [String]) throws {
+        if args.contains("--all") || args.contains("-a") {
+            let externalDisks = DiskProbe.listDisks(includeInternal: false).filter { !$0.isProtected }
+            if externalDisks.isEmpty {
+                print("No external disks to eject.")
+                return
+            }
+            var failures: [String] = []
+            for disk in externalDisks {
+                do {
+                    try MountManager.shared.eject(target: disk.bsdName)
+                    print("Ejected /dev/\(disk.bsdName) (\(disk.name)).")
+                } catch {
+                    failures.append("/dev/\(disk.bsdName): \(error.localizedDescription)")
+                }
+            }
+            if !failures.isEmpty {
+                throw MontserratError.commandFailed("eject --all", exitCode: 1, output: failures.joined(separator: "; "))
+            }
+            return
+        }
+
         guard let rawTarget = extractPositionals(from: args).first else {
-            print("Usage: montserrat eject <disk>")
+            print("Usage: montserrat eject <disk|--all>")
             exit(1)
         }
         let target = DiskProbe.normalizeTargetPath(rawTarget)
@@ -570,6 +624,8 @@ struct MontserratCLI {
             }
             if let mnt = session.mountedVolumePoint {
                 print("  Mounted At:     \(mnt)")
+            } else if let err = session.innerMountError {
+                print("  Mount Warning:  Unlocked, but inner volume mount failed: \(err)")
             }
         case "lock", "close":
             guard let target = rest.first(where: { !$0.hasPrefix("-") }) else {
@@ -658,6 +714,9 @@ struct MontserratCLI {
                 )
                 let mnt = s.mountedVolumePoint.map { " -> mounted at \($0)" } ?? ""
                 print("Activated multi-PV \(s.volumeName) at \(s.virtualBlockPath)\(mnt)")
+                if let err = s.innerMountError {
+                    print("  Mount Warning: \(err)")
+                }
             } else {
                 let sessions = try ContainerManager.shared.activateLVM2(
                     target: pvTargets[0],
@@ -668,6 +727,9 @@ struct MontserratCLI {
                 for s in sessions {
                     let mnt = s.mountedVolumePoint.map { " -> mounted at \($0)" } ?? ""
                     print("Activated \(s.volumeName) at \(s.virtualBlockPath)\(mnt)")
+                    if let err = s.innerMountError {
+                        print("  Mount Warning: \(err)")
+                    }
                 }
             }
         case "deactivate":
@@ -734,6 +796,9 @@ struct MontserratCLI {
             let session = try ContainerManager.shared.assembleRAID(memberPaths: members, mountInnerVolume: mountVol)
             let mnt = session.mountedVolumePoint.map { " -> mounted at \($0)" } ?? ""
             print("Assembled \(session.containerKind) (\(session.volumeName)) at \(session.virtualBlockPath)\(mnt)")
+            if let err = session.innerMountError {
+                print("  Mount Warning: \(err)")
+            }
         case "stop", "close":
             guard let target = rest.first(where: { !$0.hasPrefix("-") }) else {
                 print("Usage: montserrat raid stop <session-id|mountpoint>")
@@ -814,6 +879,9 @@ struct MontserratCLI {
                 password: password
             )
             print("Mounted \(session.volumeName) [\(session.containerKind)] -> \(session.mountedVolumePoint ?? session.mapperMountPoint)")
+            if let err = session.innerMountError {
+                print("  Mount Warning: \(err)")
+            }
         case "extract":
             guard pos.count >= 2 else {
                 print("Usage: montserrat sparsebundle extract <bundle|dmg|disk> [src_path] <dest_dir> [--snapshot <name>]")
@@ -889,6 +957,189 @@ struct MontserratCLI {
             print(report.formattedPlainText())
         }
         if report.hasErrors {
+            exit(1)
+        }
+    }
+
+    static func handleCompletions(args: [String]) {
+        guard let shell = args.first?.lowercased() else {
+            print("Usage: montserrat completions <zsh|bash|fish>")
+            exit(1)
+        }
+        switch shell {
+        case "zsh":
+            print(#"""
+            #compdef montserrat
+
+            _montserrat() {
+              local -a commands
+              commands=(
+                'list:List external disks and partitions'
+                'probe:Inspect filesystem or container superblock'
+                'mount:Mount a disk or image'
+                'unmount:Unmount a volume or --all'
+                'eject:Unmount and eject a disk or --all'
+                'status:Show active Montserrat mounts'
+                'check:Read-only filesystem check'
+                'repair:Repair filesystem errors'
+                'format:Format a partition or image'
+                'luks:Inspect and unlock LUKS1/LUKS2 volumes'
+                'lvm:Inspect and activate LVM2 volume groups'
+                'raid:Inspect and assemble Linux mdadm RAID arrays'
+                'sparsebundle:Inspect, mount, or extract macOS backup bundles'
+                'recover:Generate diagnostics and launch TestDisk-NG / PhotoRec-NG'
+                'cleanup-daemon:Remove legacy v1.x root daemon'
+                'doctor:Check FSKit, FUSE-T, and engine readiness'
+                'completions:Generate shell completion scripts'
+                'engines:Show discovered engine binary paths'
+                'install-fuse-t:Install FUSE-T runtime package'
+              )
+
+              if (( CURRENT == 2 )); then
+                _describe -t commands 'montserrat command' commands
+                return
+              fi
+
+              case "$words[2]" in
+                mount)
+                  _arguments \
+                    '--read-only[Mount read-only]' \
+                    '--ro[Mount read-only]' \
+                    '--at[Custom mount point]:directory:_files -/' \
+                    '--backend[Runtime backend]:backend:(auto fskit fuse-t)' \
+                    '--auto-repair[Repair unclean filesystem before mount]' \
+                    '--allow-unclean[Allow mounting unclean filesystem]' \
+                    '--allow-other[Allow other local users]' \
+                    '--fakeroot[Map ext4 ownership to current user]' \
+                    '*--extra-dev[Extra pool member device]:file:_files' \
+                    '--timeout[Mount timeout in seconds]:seconds:' \
+                    '*:disk or image:_files'
+                  ;;
+                unmount|umount)
+                  _arguments '--all[Unmount all active mounts]' '--force[Force unmount]' '*:target:_files'
+                  ;;
+                eject)
+                  _arguments '--all[Eject all external disks]' '*:disk:_files'
+                  ;;
+                list)
+                  _arguments '--all[Include internal disks]' '--json[Output JSON]'
+                  ;;
+                probe|status|doctor)
+                  _arguments '--json[Output JSON]' '*:target:_files'
+                  ;;
+                check|fsck|repair)
+                  _arguments '--force[Force check/repair]' '*:target:_files'
+                  ;;
+                format|mkfs)
+                  _arguments \
+                    '--type[Filesystem type]:type:(ext4 ext3 ext2 ntfs)' \
+                    '--label[Volume label]:label:' \
+                    '--block-size[Block size]:size:(1024 2048 4096)' \
+                    '--flash[Optimize for SD/USB flash]' \
+                    '--force[Force format]' \
+                    '--yes[Skip confirmation]' \
+                    '*:target:_files'
+                  ;;
+                luks)
+                  _values 'luks subcommand' info unlock lock status
+                  ;;
+                lvm)
+                  _values 'lvm subcommand' scan activate deactivate
+                  ;;
+                raid)
+                  _values 'raid subcommand' scan assemble stop
+                  ;;
+                sparsebundle|timemachine|backup)
+                  _values 'sparsebundle subcommand' info mount extract unmount
+                  ;;
+                completions)
+                  _values 'shell' zsh bash fish
+                  ;;
+              esac
+            }
+
+            _montserrat "$@"
+            """#)
+        case "bash":
+            print(#"""
+            _montserrat_completions() {
+              local cur prev words cword
+              COMPREPLY=()
+              cur="${COMP_WORDS[COMP_CWORD]}"
+              prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+              local cmds="list probe mount unmount eject status check repair format luks lvm raid sparsebundle recover cleanup-daemon doctor completions engines install-fuse-t"
+              if [[ ${COMP_CWORD} -eq 1 ]]; then
+                COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
+                return 0
+              fi
+
+              case "${COMP_WORDS[1]}" in
+                mount)
+                  COMPREPLY=( $(compgen -W "--read-only --at --backend --auto-repair --allow-unclean --allow-other --fakeroot --extra-dev --timeout" -f -- "${cur}") )
+                  ;;
+                unmount|umount)
+                  COMPREPLY=( $(compgen -W "--all --force" -f -- "${cur}") )
+                  ;;
+                eject)
+                  COMPREPLY=( $(compgen -W "--all" -f -- "${cur}") )
+                  ;;
+                list)
+                  COMPREPLY=( $(compgen -W "--all --json" -- "${cur}") )
+                  ;;
+                format|mkfs)
+                  COMPREPLY=( $(compgen -W "--type --label --block-size --flash --force --yes" -f -- "${cur}") )
+                  ;;
+                luks)
+                  COMPREPLY=( $(compgen -W "info unlock lock status" -- "${cur}") )
+                  ;;
+                lvm)
+                  COMPREPLY=( $(compgen -W "scan activate deactivate" -- "${cur}") )
+                  ;;
+                raid)
+                  COMPREPLY=( $(compgen -W "scan assemble stop" -- "${cur}") )
+                  ;;
+                sparsebundle|timemachine|backup)
+                  COMPREPLY=( $(compgen -W "info mount extract unmount" -- "${cur}") )
+                  ;;
+                completions)
+                  COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
+                  ;;
+                *)
+                  COMPREPLY=( $(compgen -f -- "${cur}") )
+                  ;;
+              esac
+            }
+            complete -F _montserrat_completions montserrat
+            """#)
+        case "fish":
+            print(#"""
+            complete -c montserrat -n "__fish_use_subcommand" -a list -d "List external disks and partitions"
+            complete -c montserrat -n "__fish_use_subcommand" -a probe -d "Inspect filesystem or container superblock"
+            complete -c montserrat -n "__fish_use_subcommand" -a mount -d "Mount a disk or image"
+            complete -c montserrat -n "__fish_use_subcommand" -a unmount -d "Unmount a volume or --all"
+            complete -c montserrat -n "__fish_use_subcommand" -a eject -d "Unmount and eject a disk or --all"
+            complete -c montserrat -n "__fish_use_subcommand" -a status -d "Show active Montserrat mounts"
+            complete -c montserrat -n "__fish_use_subcommand" -a check -d "Read-only filesystem check"
+            complete -c montserrat -n "__fish_use_subcommand" -a repair -d "Repair filesystem errors"
+            complete -c montserrat -n "__fish_use_subcommand" -a format -d "Format a partition or image"
+            complete -c montserrat -n "__fish_use_subcommand" -a luks -d "Inspect and unlock LUKS volumes"
+            complete -c montserrat -n "__fish_use_subcommand" -a lvm -d "Inspect and activate LVM2 volume groups"
+            complete -c montserrat -n "__fish_use_subcommand" -a raid -d "Inspect and assemble mdadm RAID arrays"
+            complete -c montserrat -n "__fish_use_subcommand" -a sparsebundle -d "Inspect, mount, or extract macOS backup bundles"
+            complete -c montserrat -n "__fish_use_subcommand" -a recover -d "Generate diagnostics and launch recovery tools"
+            complete -c montserrat -n "__fish_use_subcommand" -a cleanup-daemon -d "Remove legacy v1.x daemon"
+            complete -c montserrat -n "__fish_use_subcommand" -a doctor -d "Check system readiness"
+            complete -c montserrat -n "__fish_use_subcommand" -a completions -d "Print shell completion script"
+            complete -c montserrat -n "__fish_use_subcommand" -a engines -d "Show engine paths"
+            complete -c montserrat -n "__fish_use_subcommand" -a install-fuse-t -d "Install FUSE-T runtime"
+            complete -c montserrat -n "__fish_seen_subcommand_from unmount umount" -l all -d "Unmount all active mounts"
+            complete -c montserrat -n "__fish_seen_subcommand_from unmount umount" -l force -d "Force unmount"
+            complete -c montserrat -n "__fish_seen_subcommand_from eject" -l all -d "Eject all external disks"
+            complete -c montserrat -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
+            """#)
+        default:
+            fputs("Error: Unsupported shell '\(shell)'. Choose one of: zsh, bash, fish.\n", stderr)
             exit(1)
         }
     }

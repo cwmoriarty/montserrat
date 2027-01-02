@@ -129,6 +129,12 @@ public enum DiskProbe {
 
             var results: [DiskInfo] = []
             for entry in wholeDisks {
+                if !includeInternal {
+                    let isInternal = (entry.desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool) ?? false
+                    if isInternal {
+                        continue
+                    }
+                }
                 let childParts = (partitionsByWhole[entry.bsdName] ?? []).sorted {
                     $0.localizedStandardCompare($1) == .orderedAscending
                 }

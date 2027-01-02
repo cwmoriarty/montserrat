@@ -3,6 +3,18 @@ import AppKit
 
 final class MontserratAppDelegate: NSObject, NSApplicationDelegate {
     var onOpenSetupWindow: (() -> Void)?
+    var onOpenURLs: (([URL]) -> Void)?
+    private var queuedURLs: [URL] = []
+
+    func bindHandlers(onOpenSetup: @escaping () -> Void, onOpenURLs: @escaping ([URL]) -> Void) {
+        self.onOpenSetupWindow = onOpenSetup
+        self.onOpenURLs = onOpenURLs
+        if !queuedURLs.isEmpty {
+            let pending = queuedURLs
+            queuedURLs.removeAll()
+            onOpenURLs(pending)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let key = "montserrat.hasCompletedFirstLaunch"
@@ -19,6 +31,15 @@ final class MontserratAppDelegate: NSObject, NSApplicationDelegate {
         }
         return true
     }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let handler = onOpenURLs {
+            handler(urls)
+        } else {
+            queuedURLs.append(contentsOf: urls)
+        }
+    }
 }
 
 @main
@@ -27,15 +48,19 @@ struct MontserratApp: App {
     @StateObject private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
 
+    private var menuBarIcon: String {
+        (model.activeMounts.isEmpty && model.containerSessions.isEmpty)
+            ? "externaldrive"
+            : "externaldrive.fill.badge.checkmark"
+    }
+
     var body: some Scene {
-        MenuBarExtra("Montserrat", systemImage: "externaldrive.badge.checkmark") {
+        MenuBarExtra("Montserrat", systemImage: menuBarIcon) {
             DiskMenuView(model: model, onOpenSetup: {
                 presentSetupWindow()
             })
             .onAppear {
-                appDelegate.onOpenSetupWindow = {
-                    presentSetupWindow()
-                }
+                bindDelegateHandlers()
             }
         }
         .menuBarExtraStyle(.window)
@@ -43,13 +68,22 @@ struct MontserratApp: App {
         Window("Montserrat Setup", id: "welcome") {
             WelcomeSetupView(model: model)
                 .onAppear {
-                    appDelegate.onOpenSetupWindow = {
-                        presentSetupWindow()
-                    }
+                    bindDelegateHandlers()
                 }
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
+    }
+
+    private func bindDelegateHandlers() {
+        appDelegate.bindHandlers(
+            onOpenSetup: { presentSetupWindow() },
+            onOpenURLs: { urls in
+                Task { @MainActor in
+                    model.handleIncomingFileURLs(urls)
+                }
+            }
+        )
     }
 
     private func presentSetupWindow() {

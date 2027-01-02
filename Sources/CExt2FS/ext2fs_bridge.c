@@ -20,6 +20,15 @@ typedef struct {
     ext4_io_flush_fn flush_fn;
 } ext4_io_backend_t;
 
+#define EXT4_READ_CACHE_SLOTS 8
+
+typedef struct {
+    ext2_ino_t ino;
+    ext2_file_t file;
+    uint64_t last_used;
+    uint64_t current_pos;
+} ext4_cached_read_t;
+
 struct ext4_context {
     ext2_filsys fs;
     int read_only;
@@ -27,19 +36,68 @@ struct ext4_context {
     ext4_io_backend_t *io_backend;
     ext2_ino_t cached_write_ino;
     ext2_file_t cached_write_file;
+    ext4_cached_read_t read_cache[EXT4_READ_CACHE_SLOTS];
+    uint64_t read_cache_clock;
 };
+
+static int init_recursive_mutex(pthread_mutex_t *mutex) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) {
+        return pthread_mutex_init(mutex, NULL);
+    }
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    int rc = pthread_mutex_init(mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return rc;
+}
+
+static int is_valid_entry_name(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    if (strchr(name, '/') != NULL) return 0;
+    return 1;
+}
+
+static void close_cached_read_slot_locked(ext4_cached_read_t *slot) {
+    if (slot && slot->file) {
+        ext2fs_file_close(slot->file);
+        slot->file = NULL;
+        slot->ino = 0;
+        slot->last_used = 0;
+        slot->current_pos = 0;
+    }
+}
+
+static void invalidate_cached_read_file_locked(ext4_context_t *ctx, ext2_ino_t ino) {
+    if (!ctx || ino == 0) return;
+    for (int i = 0; i < EXT4_READ_CACHE_SLOTS; i++) {
+        if (ctx->read_cache[i].file && ctx->read_cache[i].ino == ino) {
+            close_cached_read_slot_locked(&ctx->read_cache[i]);
+        }
+    }
+}
+
+static void close_all_cached_read_files_locked(ext4_context_t *ctx) {
+    if (!ctx) return;
+    for (int i = 0; i < EXT4_READ_CACHE_SLOTS; i++) {
+        close_cached_read_slot_locked(&ctx->read_cache[i]);
+    }
+}
 
 static void close_cached_write_file_locked(ext4_context_t *ctx) {
     if (ctx && ctx->cached_write_file) {
+        ext2_ino_t dirty_ino = ctx->cached_write_ino;
         ext2fs_file_close(ctx->cached_write_file);
         ctx->cached_write_file = NULL;
         ctx->cached_write_ino = 0;
+        invalidate_cached_read_file_locked(ctx, dirty_ino);
     }
 }
 
 static void flush_cached_write_file_locked(ext4_context_t *ctx, uint64_t ino) {
     if (ctx && ctx->cached_write_file && (ino == 0 || ctx->cached_write_ino == (ext2_ino_t)ino)) {
         ext2fs_file_flush(ctx->cached_write_file);
+        invalidate_cached_read_file_locked(ctx, ctx->cached_write_ino);
     }
 }
 
@@ -99,13 +157,15 @@ static errcode_t cb_io_rw_bytes(ext4_io_backend_t *backend, uint64_t offset, siz
     uint64_t end = offset + bytes;
     uint64_t aligned_end = ((end + pbs - 1) / pbs) * pbs;
     size_t aligned_len = (size_t)(aligned_end - aligned_start);
-    uint8_t *bounce = (uint8_t *)malloc(aligned_len);
+    uint8_t stack_buf[8192];
+    uint8_t *heap_buf = NULL;
+    uint8_t *bounce = (aligned_len <= sizeof(stack_buf)) ? stack_buf : (heap_buf = (uint8_t *)malloc(aligned_len));
     if (!bounce) return ENOMEM;
 
     size_t got = 0;
     int rc = backend->read_fn(backend->io_ctx, aligned_start, aligned_len, bounce, &got);
     if (rc != 0 || got < (size_t)(end - aligned_start)) {
-        free(bounce);
+        free(heap_buf);
         return EIO;
     }
 
@@ -117,11 +177,11 @@ static errcode_t cb_io_rw_bytes(ext4_io_backend_t *backend, uint64_t offset, siz
         size_t put = 0;
         rc = backend->write_fn(backend->io_ctx, aligned_start, aligned_len, bounce, &put);
         if (rc != 0 || put != aligned_len) {
-            free(bounce);
+            free(heap_buf);
             return EIO;
         }
     }
-    free(bounce);
+    free(heap_buf);
     return 0;
 }
 
@@ -192,7 +252,7 @@ int ext4_bridge_mount(const char *device_path, int read_only, ext4_context_t **o
         return -ENOMEM;
     }
 
-    pthread_mutex_init(&ctx->lock, NULL);
+    init_recursive_mutex(&ctx->lock);
     ctx->read_only = read_only;
 
     int flags = EXT2_FLAG_64BITS;
@@ -247,7 +307,7 @@ int ext4_bridge_mount_io(
     backend->write_fn = write_fn;
     backend->flush_fn = flush_fn;
 
-    pthread_mutex_init(&ctx->lock, NULL);
+    init_recursive_mutex(&ctx->lock);
     ctx->read_only = read_only || !write_fn;
     ctx->io_backend = backend;
 
@@ -279,6 +339,7 @@ void ext4_bridge_unmount(ext4_context_t *ctx) {
 
     pthread_mutex_lock(&ctx->lock);
     close_cached_write_file_locked(ctx);
+    close_all_cached_read_files_locked(ctx);
     if (ctx->fs) {
         if (!ctx->read_only) {
             ext2fs_flush2(ctx->fs, 0);
@@ -298,6 +359,7 @@ int ext4_bridge_sync(ext4_context_t *ctx) {
 
     pthread_mutex_lock(&ctx->lock);
     close_cached_write_file_locked(ctx);
+    close_all_cached_read_files_locked(ctx);
     errcode_t err = ext2fs_flush2(ctx->fs, 0);
     pthread_mutex_unlock(&ctx->lock);
 
@@ -340,23 +402,17 @@ int ext4_bridge_lookup(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
     return 0;
 }
 
-int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *out_attrs) {
+static int get_attrs_locked(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *out_attrs) {
     if (!ctx || !ctx->fs || !out_attrs) return -EINVAL;
 
-    pthread_mutex_lock(&ctx->lock);
     flush_cached_write_file_locked(ctx, ino);
     struct ext2_inode_large inode;
     memset(&inode, 0, sizeof(inode));
     errcode_t err = ext2fs_read_inode_full(ctx->fs, (ext2_ino_t)ino, (struct ext2_inode *)&inode, sizeof(inode));
-    uint64_t stat_blocks = 0;
-    if (!err) {
-        stat_blocks = (uint64_t)ext2fs_get_stat_i_blocks(ctx->fs, (struct ext2_inode *)&inode);
-    }
-    pthread_mutex_unlock(&ctx->lock);
-
     if (err) {
         return -ENOENT;
     }
+    uint64_t stat_blocks = (uint64_t)ext2fs_get_stat_i_blocks(ctx->fs, (struct ext2_inode *)&inode);
 
     memset(out_attrs, 0, sizeof(ext4_item_attrs_t));
     out_attrs->ino = ino;
@@ -408,6 +464,15 @@ int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *
     return 0;
 }
 
+int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *out_attrs) {
+    if (!ctx || !ctx->fs || !out_attrs) return -EINVAL;
+
+    pthread_mutex_lock(&ctx->lock);
+    int rc = get_attrs_locked(ctx, ino, out_attrs);
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
 int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, const ext4_item_attrs_t *in_attrs) {
     if (!ctx || !ctx->fs || !in_attrs) return -EINVAL;
     if (ctx->read_only) return -EROFS;
@@ -416,6 +481,7 @@ int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, cons
     if (ctx->cached_write_file && ctx->cached_write_ino == (ext2_ino_t)ino) {
         close_cached_write_file_locked(ctx);
     }
+    invalidate_cached_read_file_locked(ctx, (ext2_ino_t)ino);
     struct ext2_inode_large inode;
     memset(&inode, 0, sizeof(inode));
     errcode_t err = ext2fs_read_inode_full(ctx->fs, (ext2_ino_t)ino, (struct ext2_inode *)&inode, sizeof(inode));
@@ -482,7 +548,10 @@ int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, cons
 }
 
 struct readdir_context {
+    ext4_context_t *ctx;
     ext4_dir_packer_fn packer;
+    ext4_dir_plus_packer_fn plus_packer;
+    int include_attrs;
     void *user_ctx;
     uint64_t count;
     uint64_t start_cookie;
@@ -514,7 +583,20 @@ static int readdir_iterator(ext2_ino_t dir, int entry, struct ext2_dir_entry *di
         default:               file_type = 0; break;
     }
 
-    int keep_going = rctx->packer(rctx->user_ctx, name, (uint64_t)dirent->inode, file_type, rctx->count);
+    int keep_going = 0;
+    if (rctx->plus_packer) {
+        ext4_item_attrs_t attrs;
+        const ext4_item_attrs_t *attrs_ptr = NULL;
+        if (rctx->include_attrs && get_attrs_locked(rctx->ctx, (uint64_t)dirent->inode, &attrs) == 0) {
+            attrs_ptr = &attrs;
+            if (file_type == 0) {
+                file_type = attrs.file_type;
+            }
+        }
+        keep_going = rctx->plus_packer(rctx->user_ctx, name, (uint64_t)dirent->inode, file_type, rctx->count, attrs_ptr);
+    } else {
+        keep_going = rctx->packer(rctx->user_ctx, name, (uint64_t)dirent->inode, file_type, rctx->count);
+    }
     if (!keep_going) {
         return DIRENT_ABORT;
     }
@@ -525,9 +607,10 @@ int ext4_bridge_readdir(ext4_context_t *ctx, uint64_t dir_ino, uint64_t start_co
     if (!ctx || !ctx->fs || !packer) return -EINVAL;
 
     struct readdir_context rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.ctx = ctx;
     rctx.packer = packer;
     rctx.user_ctx = user_ctx;
-    rctx.count = 0;
     rctx.start_cookie = start_cookie;
 
     pthread_mutex_lock(&ctx->lock);
@@ -537,23 +620,83 @@ int ext4_bridge_readdir(ext4_context_t *ctx, uint64_t dir_ino, uint64_t start_co
     return (err && err != DIRENT_ABORT) ? -EIO : 0;
 }
 
+int ext4_bridge_readdir_plus(ext4_context_t *ctx, uint64_t dir_ino, uint64_t start_cookie, int include_attrs, ext4_dir_plus_packer_fn packer, void *user_ctx) {
+    if (!ctx || !ctx->fs || !packer) return -EINVAL;
+
+    struct readdir_context rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.ctx = ctx;
+    rctx.plus_packer = packer;
+    rctx.include_attrs = include_attrs;
+    rctx.user_ctx = user_ctx;
+    rctx.start_cookie = start_cookie;
+
+    pthread_mutex_lock(&ctx->lock);
+    errcode_t err = ext2fs_dir_iterate2(ctx->fs, (ext2_ino_t)dir_ino, 0, NULL, readdir_iterator, &rctx);
+    pthread_mutex_unlock(&ctx->lock);
+
+    return (err && err != DIRENT_ABORT) ? -EIO : 0;
+}
+
+static ext4_cached_read_t *acquire_read_handle_locked(ext4_context_t *ctx, ext2_ino_t ino, errcode_t *out_err) {
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < EXT4_READ_CACHE_SLOTS; i++) {
+        if (ctx->read_cache[i].file && ctx->read_cache[i].ino == ino) {
+            ctx->read_cache[i].last_used = ++ctx->read_cache_clock;
+            if (out_err) *out_err = 0;
+            return &ctx->read_cache[i];
+        }
+        if (!ctx->read_cache[i].file) {
+            victim = i;
+            oldest = 0;
+        } else if (ctx->read_cache[i].last_used < oldest) {
+            oldest = ctx->read_cache[i].last_used;
+            victim = i;
+        }
+    }
+
+    close_cached_read_slot_locked(&ctx->read_cache[victim]);
+    ext2_file_t file = NULL;
+    errcode_t err = ext2fs_file_open(ctx->fs, ino, 0, &file);
+    if (err || !file) {
+        if (out_err) *out_err = err ? err : EIO;
+        return NULL;
+    }
+
+    ctx->read_cache[victim].ino = ino;
+    ctx->read_cache[victim].file = file;
+    ctx->read_cache[victim].last_used = ++ctx->read_cache_clock;
+    ctx->read_cache[victim].current_pos = 0;
+    if (out_err) *out_err = 0;
+    return &ctx->read_cache[victim];
+}
+
 int ext4_bridge_read(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *actually_read) {
     if (!ctx || !ctx->fs || !buffer) return -EINVAL;
+    if (length == 0) {
+        if (actually_read) *actually_read = 0;
+        return 0;
+    }
 
     pthread_mutex_lock(&ctx->lock);
     flush_cached_write_file_locked(ctx, ino);
-    ext2_file_t file;
-    errcode_t err = ext2fs_file_open(ctx->fs, (ext2_ino_t)ino, 0, &file);
-    if (err) {
+
+    errcode_t err = 0;
+    ext4_cached_read_t *slot = acquire_read_handle_locked(ctx, (ext2_ino_t)ino, &err);
+    if (!slot) {
         pthread_mutex_unlock(&ctx->lock);
         return -EIO;
     }
 
-    err = ext2fs_file_llseek(file, offset, SEEK_SET, NULL);
-    if (err) {
-        ext2fs_file_close(file);
-        pthread_mutex_unlock(&ctx->lock);
-        return -EIO;
+    if (slot->current_pos != offset) {
+        err = ext2fs_file_llseek(slot->file, offset, SEEK_SET, NULL);
+        if (err) {
+            close_cached_read_slot_locked(slot);
+            pthread_mutex_unlock(&ctx->lock);
+            return -EIO;
+        }
+        slot->current_pos = offset;
     }
 
     size_t total_got = 0;
@@ -562,13 +705,18 @@ int ext4_bridge_read(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t 
     while (rem > 0) {
         unsigned int chunk = (rem > 0x7FFFF000U) ? 0x7FFFF000U : (unsigned int)rem;
         unsigned int got = 0;
-        err = ext2fs_file_read(file, dst + total_got, chunk, &got);
+        err = ext2fs_file_read(slot->file, dst + total_got, chunk, &got);
         if (err) break;
         total_got += got;
         rem -= got;
         if (got < chunk) break;
     }
-    ext2fs_file_close(file);
+
+    if (err) {
+        close_cached_read_slot_locked(slot);
+    } else {
+        slot->current_pos = offset + total_got;
+    }
     pthread_mutex_unlock(&ctx->lock);
 
     if (actually_read) {
@@ -582,6 +730,7 @@ int ext4_bridge_write(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
+    invalidate_cached_read_file_locked(ctx, (ext2_ino_t)ino);
     if (ctx->cached_write_file && ctx->cached_write_ino != (ext2_ino_t)ino) {
         close_cached_write_file_locked(ctx);
     }
@@ -737,7 +886,7 @@ static void decrement_inode_links_locked(ext2_filsys fs, ext2_ino_t target_ino, 
 }
 
 int ext4_bridge_symlink(ext4_context_t *ctx, uint64_t parent_ino, const char *name, const char *target, uint64_t *out_ino) {
-    if (!ctx || !ctx->fs || !name || !target || !out_ino) return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(name) || !target || !out_ino) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
@@ -763,7 +912,7 @@ int ext4_bridge_symlink(ext4_context_t *ctx, uint64_t parent_ino, const char *na
 }
 
 int ext4_bridge_link(ext4_context_t *ctx, uint64_t target_ino, uint64_t parent_ino, const char *name) {
-    if (!ctx || !ctx->fs || !name) return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(name)) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
@@ -801,11 +950,12 @@ int ext4_bridge_link(ext4_context_t *ctx, uint64_t target_ino, uint64_t parent_i
 }
 
 int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char *old_name, uint64_t new_parent_ino, const char *new_name) {
-    if (!ctx || !ctx->fs || !old_name || !new_name) return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(old_name) || !is_valid_entry_name(new_name)) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
     close_cached_write_file_locked(ctx);
+    close_all_cached_read_files_locked(ctx);
     ext2_ino_t src_ino = 0;
     errcode_t err = ext2fs_lookup(ctx->fs, (ext2_ino_t)old_parent_ino, old_name, (int)strlen(old_name), NULL, &src_ino);
     if (err) {
@@ -938,7 +1088,7 @@ int ext4_bridge_rename(ext4_context_t *ctx, uint64_t old_parent_ino, const char 
 }
 
 int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
-    if (!ctx || !ctx->fs || !name || !out_ino || name[0] == '\0') return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(name) || !out_ino) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
@@ -985,7 +1135,7 @@ int ext4_bridge_create(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
 }
 
 int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
-    if (!ctx || !ctx->fs || !name || !out_ino || name[0] == '\0') return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(name) || !out_ino) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
@@ -1023,11 +1173,12 @@ int ext4_bridge_mkdir(ext4_context_t *ctx, uint64_t parent_ino, const char *name
 }
 
 int ext4_bridge_unlink(ext4_context_t *ctx, uint64_t parent_ino, const char *name) {
-    if (!ctx || !ctx->fs || !name) return -EINVAL;
+    if (!ctx || !ctx->fs || !is_valid_entry_name(name)) return -EINVAL;
     if (ctx->read_only) return -EROFS;
 
     pthread_mutex_lock(&ctx->lock);
     close_cached_write_file_locked(ctx);
+    close_all_cached_read_files_locked(ctx);
     ext2_ino_t target_ino = 0;
     errcode_t err = ext2fs_lookup(ctx->fs, (ext2_ino_t)parent_ino, name, (int)strlen(name), NULL, &target_ino);
     if (err) {
@@ -1149,6 +1300,7 @@ int ext4_bridge_setxattr(ext4_context_t *ctx, uint64_t ino, const char *name, co
     if (ctx->cached_write_file && ctx->cached_write_ino == (ext2_ino_t)ino) {
         close_cached_write_file_locked(ctx);
     }
+    invalidate_cached_read_file_locked(ctx, (ext2_ino_t)ino);
 
     struct ext2_xattr_handle *xh = NULL;
     errcode_t err = ext2fs_xattrs_open(ctx->fs, (ext2_ino_t)ino, &xh);

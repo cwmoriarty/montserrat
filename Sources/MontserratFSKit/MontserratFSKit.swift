@@ -68,7 +68,7 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
     let resource: FSBlockDeviceResource
     private let cacheLock = NSLock()
     private let blockSize: Int
-    private let slotCount = 32
+    private let slotCount = 128
 
     private final class CacheSlot {
         var blockIndex: UInt64 = UInt64.max
@@ -81,21 +81,25 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
     }
 
     private var slots: [CacheSlot]
+    private var indexByBlock: [UInt64: Int] = [:]
     private var accessCounter: UInt64 = 0
     private var writeGeneration: UInt64 = 0
 
     init(resource: FSBlockDeviceResource) {
         self.resource = resource
         let pbs = max(Int(resource.physicalBlockSize), 512)
-        // Align cache slot size to a multiple of physicalBlockSize, at least 16 KiB
-        let minSlot = 16384
-        self.blockSize = ((minSlot + pbs - 1) / pbs) * pbs
-        self.slots = (0..<32).map { _ in CacheSlot(size: ((minSlot + pbs - 1) / pbs) * pbs) }
+        // Align cache slot size to a multiple of physicalBlockSize, at least 64 KiB (128 * 64 KiB = 8 MiB LRU cache)
+        let minSlot = 65536
+        let alignedBlockSize = ((minSlot + pbs - 1) / pbs) * pbs
+        self.blockSize = alignedBlockSize
+        self.slots = (0..<128).map { _ in CacheSlot(size: alignedBlockSize) }
+        self.indexByBlock.reserveCapacity(128)
     }
 
     func invalidateCache() {
         cacheLock.lock()
         writeGeneration &+= 1
+        indexByBlock.removeAll(keepingCapacity: true)
         for slot in slots {
             slot.blockIndex = UInt64.max
             slot.validLength = 0
@@ -111,10 +115,23 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
         let lastBlock = lastByte / bs
         cacheLock.lock()
         writeGeneration &+= 1
-        for slot in slots {
-            if slot.blockIndex != UInt64.max && slot.blockIndex >= firstBlock && slot.blockIndex <= lastBlock {
-                slot.blockIndex = UInt64.max
-                slot.validLength = 0
+        if lastBlock >= firstBlock && (lastBlock - firstBlock) <= UInt64(slotCount) {
+            var b = firstBlock
+            while b <= lastBlock {
+                if let idx = indexByBlock.removeValue(forKey: b) {
+                    slots[idx].blockIndex = UInt64.max
+                    slots[idx].validLength = 0
+                }
+                if b == UInt64.max { break }
+                b += 1
+            }
+        } else {
+            for slot in slots {
+                if slot.blockIndex != UInt64.max && slot.blockIndex >= firstBlock && slot.blockIndex <= lastBlock {
+                    indexByBlock.removeValue(forKey: slot.blockIndex)
+                    slot.blockIndex = UInt64.max
+                    slot.validLength = 0
+                }
             }
         }
         cacheLock.unlock()
@@ -191,14 +208,9 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
             accessCounter &+= 1
             let stamp = accessCounter
 
-            var hitSlot: CacheSlot?
-            for slot in slots where slot.blockIndex == blkIdx {
-                slot.lastUsed = stamp
-                hitSlot = slot
-                break
-            }
-
-            if let hit = hitSlot {
+            if let hitIdx = indexByBlock[blkIdx] {
+                let hit = slots[hitIdx]
+                hit.lastUsed = stamp
                 if hit.validLength <= inBlkOff {
                     cacheLock.unlock()
                     return dstOff > 0 ? dstOff : -1
@@ -273,20 +285,34 @@ private final class FSBlockDeviceIOBridge: SuperblockReadable, @unchecked Sendab
             if writeGeneration == genAtStart {
                 accessCounter &+= 1
                 let storeStamp = accessCounter
-                var victim = slots[0]
-                for slot in slots {
-                    if slot.blockIndex == blkIdx {
-                        victim = slot
-                        break
+                let victimIdx: Int
+                if let existingIdx = indexByBlock[blkIdx] {
+                    victimIdx = existingIdx
+                } else {
+                    var bestIdx = 0
+                    var bestLastUsed = slots[0].lastUsed
+                    for i in 0..<slots.count {
+                        if slots[i].blockIndex == UInt64.max {
+                            bestIdx = i
+                            break
+                        }
+                        if slots[i].lastUsed < bestLastUsed {
+                            bestLastUsed = slots[i].lastUsed
+                            bestIdx = i
+                        }
                     }
-                    if slot.blockIndex == UInt64.max || slot.lastUsed < victim.lastUsed {
-                        victim = slot
+                    victimIdx = bestIdx
+                    let oldBlk = slots[victimIdx].blockIndex
+                    if oldBlk != UInt64.max {
+                        indexByBlock.removeValue(forKey: oldBlk)
                     }
                 }
+                let victim = slots[victimIdx]
                 victim.blockIndex = blkIdx
                 victim.validLength = got
                 victim.lastUsed = storeStamp
                 victim.data = tmp
+                indexByBlock[blkIdx] = victimIdx
             }
             cacheLock.unlock()
 
@@ -460,7 +486,6 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
     private func openViaResource(_ resource: FSBlockDeviceResource) -> (OpaquePointer, FSBlockDeviceIOBridge?)? {
         let bridge = FSBlockDeviceIOBridge(resource: resource)
         let ctxPtr = Unmanaged.passUnretained(bridge).toOpaque()
-        let pbs = UInt32(max(resource.physicalBlockSize, 512))
 
         let readFn: ext4_io_read_fn = { rawCtx, offset, length, buffer, outRead in
             guard let rawCtx, let buffer else { return Int32(-EINVAL) }
@@ -500,11 +525,13 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
         }
 
         var ctx: OpaquePointer?
+        // FSBlockDeviceIOBridge enforces physicalBlockSize alignment and 8 MiB caching,
+        // so pass phys_block_size = 1 to avoid redundant bounce-buffer amplification in C.
         let rc = resource.bsdName.withCString { cName in
             ext4_bridge_mount_io(
                 cName,
                 isReadOnly ? 1 : 0,
-                pbs,
+                1,
                 ctxPtr,
                 readFn,
                 isReadOnly ? nil : writeFn,
@@ -987,34 +1014,29 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
 
     private final class Ext4DirPackContext {
         let volume: Ext4FSVolume
-        let ctx: OpaquePointer
-        let packer: FSDirectoryEntryPacker
-        let includeAttributes: Bool
-        init(volume: Ext4FSVolume, ctx: OpaquePointer, packer: FSDirectoryEntryPacker, includeAttributes: Bool) {
+        let pack: (FSFileName, FSItem.ItemType, FSItem.Identifier, UInt64, FSItem.Attributes?) -> Bool
+        init(volume: Ext4FSVolume, pack: @escaping (FSFileName, FSItem.ItemType, FSItem.Identifier, UInt64, FSItem.Attributes?) -> Bool) {
             self.volume = volume
-            self.ctx = ctx
-            self.packer = packer
-            self.includeAttributes = includeAttributes
+            self.pack = pack
         }
     }
 
-    public func enumerateDirectory(
-        _ directory: FSItem,
-        startingAt cookie: FSDirectoryCookie,
+    internal func enumerateDirectoryEntries(
+        for dirIno: UInt64,
+        startingAt cookie: UInt64,
         verifier: FSDirectoryVerifier,
-        attributes: FSItem.GetAttributesRequest?,
-        packer: FSDirectoryEntryPacker,
-        replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, (any Error)?) -> Void
-    ) {
-        let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? 2
-        let res: (Int32, FSDirectoryVerifier)? = gate.withHandle { ctx in
+        includeAttributes: Bool,
+        pack: @escaping (FSFileName, FSItem.ItemType, FSItem.Identifier, UInt64, FSItem.Attributes?) -> Bool
+    ) -> (Int32, FSDirectoryVerifier)? {
+        let wantAttrs: Int32 = includeAttributes ? 1 : 0
+        return gate.withHandle { ctx in
             var dirAttrs = ext4_item_attrs_t()
             let attrRc = ext4_bridge_get_attrs(ctx, dirIno, &dirAttrs)
             if attrRc != 0 { return (attrRc, verifier) }
             if dirAttrs.file_type != 2 { return (-ENOTDIR, verifier) }
 
-            let packCtx = Ext4DirPackContext(volume: self, ctx: ctx, packer: packer, includeAttributes: attributes != nil)
-            let rc = ext4_bridge_readdir(ctx, dirIno, cookie.rawValue, { userCtx, cName, ino, fType, nextCookie in
+            let packCtx = Ext4DirPackContext(volume: self, pack: pack)
+            let rc = ext4_bridge_readdir_plus(ctx, dirIno, cookie, wantAttrs, { userCtx, cName, ino, fType, nextCookie, cEntryAttrsPtr in
                 guard let userCtx = userCtx, let cName = cName else { return Int32(0) }
                 let holder = Unmanaged<Ext4DirPackContext>.fromOpaque(userCtx).takeUnretainedValue()
                 let nameStr = String(cString: cName)
@@ -1027,25 +1049,38 @@ public final class Ext4FSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWri
                 default: itemType = .unknown
                 }
                 let itemID = FSItem.Identifier(rawValue: ino) ?? .invalid
-                var entryAttrs: FSItem.Attributes? = nil
-                if holder.includeAttributes {
-                    var cEntryAttrs = ext4_item_attrs_t()
-                    if ext4_bridge_get_attrs(holder.ctx, ino, &cEntryAttrs) == 0 {
-                        entryAttrs = holder.volume.buildAttributes(from: cEntryAttrs)
-                    }
-                }
-                let success = holder.packer.packEntry(
-                    name: fn,
-                    itemType: itemType,
-                    itemID: itemID,
-                    nextCookie: FSDirectoryCookie(rawValue: nextCookie),
-                    attributes: entryAttrs
-                )
+                let entryAttrs: FSItem.Attributes? = cEntryAttrsPtr.map { holder.volume.buildAttributes(from: $0.pointee) }
+                let success = holder.pack(fn, itemType, itemID, nextCookie, entryAttrs)
                 return success ? Int32(1) : Int32(0)
             }, Unmanaged.passUnretained(packCtx).toOpaque())
 
             if rc != 0 { return (rc, verifier) }
             return (0, computeDirectoryVerifier(ctx: ctx, dirIno: dirIno))
+        }
+    }
+
+    public func enumerateDirectory(
+        _ directory: FSItem,
+        startingAt cookie: FSDirectoryCookie,
+        verifier: FSDirectoryVerifier,
+        attributes: FSItem.GetAttributesRequest?,
+        packer: FSDirectoryEntryPacker,
+        replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, (any Error)?) -> Void
+    ) {
+        let dirIno = (directory as? Ext4FSItem)?.inodeNumber ?? 2
+        let res = enumerateDirectoryEntries(
+            for: dirIno,
+            startingAt: cookie.rawValue,
+            verifier: verifier,
+            includeAttributes: attributes != nil
+        ) { name, itemType, itemID, nextCookie, entryAttrs in
+            packer.packEntry(
+                name: name,
+                itemType: itemType,
+                itemID: itemID,
+                nextCookie: FSDirectoryCookie(rawValue: nextCookie),
+                attributes: entryAttrs
+            )
         }
         guard let (rc, newVerifier) = res else {
             reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
@@ -1444,23 +1479,7 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         reply(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
-    public func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
-        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
-        let res: (Int32, legacyfs_attr_t)? = gate.withHandle { h in
-            let ino = inoOpt ?? legacyfs_root_ino(h)
-            var cAttr = legacyfs_attr_t()
-            let rc = legacyfs_getattr(h, ino, &cAttr)
-            return (rc, cAttr)
-        }
-        guard let (rc, cAttr) = res else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-            return
-        }
-        guard rc == 0 else {
-            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
-            return
-        }
-
+    private func buildAttributes(from cAttr: legacyfs_attr_t) -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         attrs.fileID = FSItem.Identifier(rawValue: cAttr.ino) ?? .invalid
         attrs.uid = cAttr.uid
@@ -1478,20 +1497,49 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         case LEGACYFS_FT_SYMLINK: attrs.type = .symlink
         default: attrs.type = .unknown
         }
-        reply(attrs, nil)
+        return attrs
+    }
+
+    public func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
+        let inoOpt = (item as? Ext4FSItem)?.inodeNumber
+        let res: (Int32, legacyfs_attr_t)? = gate.withHandle { h in
+            let ino = inoOpt ?? legacyfs_root_ino(h)
+            var cAttr = legacyfs_attr_t()
+            let rc = legacyfs_getattr(h, ino, &cAttr)
+            return (rc, cAttr)
+        }
+        guard let (rc, cAttr) = res else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+            return
+        }
+        guard rc == 0 else {
+            reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(-rc)))
+            return
+        }
+        reply(buildAttributes(from: cAttr), nil)
     }
 
     public func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, replyHandler reply: @escaping @Sendable (FSItem.Attributes?, (any Error)?) -> Void) {
         reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
+    private struct DeferredDirEntry {
+        let name: String
+        let ino: UInt64
+        let itemType: FSItem.ItemType
+        let nextCookie: UInt64
+    }
+
     private final class LegacyDirPackContext {
         let packer: FSDirectoryEntryPacker
         let skipCount: UInt64
+        let collectForAttributes: Bool
+        var collected: [DeferredDirEntry] = []
         var index: UInt64 = 0
-        init(packer: FSDirectoryEntryPacker, skipCount: UInt64) {
+        init(packer: FSDirectoryEntryPacker, skipCount: UInt64, collectForAttributes: Bool) {
             self.packer = packer
             self.skipCount = skipCount
+            self.collectForAttributes = collectForAttributes
         }
     }
 
@@ -1504,11 +1552,12 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, (any Error)?) -> Void
     ) {
         let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let packCtx = LegacyDirPackContext(packer: packer, skipCount: cookie.rawValue)
+        let wantAttrs = (attributes != nil)
+        let packCtx = LegacyDirPackContext(packer: packer, skipCount: cookie.rawValue, collectForAttributes: wantAttrs)
 
         guard let rc = gate.withHandle({ h -> Int32 in
             let dirIno = dirInoOpt ?? legacyfs_root_ino(h)
-            return legacyfs_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
+            let readRc = legacyfs_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
                 guard let rawCtx, let cName else { return 0 }
                 let ctx = Unmanaged<LegacyDirPackContext>.fromOpaque(rawCtx).takeUnretainedValue()
                 let currentIdx = ctx.index
@@ -1523,8 +1572,13 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 case LEGACYFS_FT_SYMLINK: itemType = .symlink
                 default: itemType = .unknown
                 }
+                let nameStr = String(cString: cName)
+                if ctx.collectForAttributes {
+                    ctx.collected.append(DeferredDirEntry(name: nameStr, ino: ino, itemType: itemType, nextCookie: currentIdx + 1))
+                    return ctx.collected.count >= 256 ? 1 : 0
+                }
                 let ok = ctx.packer.packEntry(
-                    name: FSFileName(string: String(cString: cName)),
+                    name: FSFileName(string: nameStr),
                     itemType: itemType,
                     itemID: FSItem.Identifier(rawValue: ino) ?? .invalid,
                     nextCookie: FSDirectoryCookie(rawValue: currentIdx + 1),
@@ -1532,6 +1586,24 @@ public final class LegacyFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 )
                 return ok ? 0 : 1
             }, Unmanaged.passUnretained(packCtx).toOpaque())
+
+            if readRc >= 0 && wantAttrs {
+                for entry in packCtx.collected {
+                    var cAttr = legacyfs_attr_t()
+                    let entryAttrs: FSItem.Attributes? = (legacyfs_getattr(h, entry.ino, &cAttr) == 0)
+                        ? self.buildAttributes(from: cAttr)
+                        : nil
+                    let ok = packer.packEntry(
+                        name: FSFileName(string: entry.name),
+                        itemType: entry.itemType,
+                        itemID: FSItem.Identifier(rawValue: entry.ino) ?? .invalid,
+                        nextCookie: FSDirectoryCookie(rawValue: entry.nextCookie),
+                        attributes: entryAttrs
+                    )
+                    if !ok { break }
+                }
+            }
+            return readRc
         }) else {
             reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return
@@ -1809,13 +1881,23 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)))
     }
 
+    private struct DeferredAEXEntry {
+        let name: String
+        let ino: UInt64
+        let itemType: FSItem.ItemType
+        let nextCookie: UInt64
+    }
+
     private final class AEXDirPackContext {
         let packer: FSDirectoryEntryPacker
         let skipCount: UInt64
+        let collectForAttributes: Bool
+        var collected: [DeferredAEXEntry] = []
         var index: UInt64 = 0
-        init(packer: FSDirectoryEntryPacker, skipCount: UInt64) {
+        init(packer: FSDirectoryEntryPacker, skipCount: UInt64, collectForAttributes: Bool) {
             self.packer = packer
             self.skipCount = skipCount
+            self.collectForAttributes = collectForAttributes
         }
     }
 
@@ -1828,11 +1910,14 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
         replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, (any Error)?) -> Void
     ) {
         let dirInoOpt = (directory as? Ext4FSItem)?.inodeNumber
-        let packCtx = AEXDirPackContext(packer: packer, skipCount: cookie.rawValue)
+        let wantAttrs = (attributes != nil)
+        let packCtx = AEXDirPackContext(packer: packer, skipCount: cookie.rawValue, collectForAttributes: wantAttrs)
 
         guard let rc = gate.withHandle({ h -> Int32 in
             let dirIno = dirInoOpt ?? aex_root_ino(h)
-            return aex_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
+            // Note: aex_readdir holds fs->lock internally, so when attributes are requested we
+            // collect a bounded batch first, let aex_readdir release fs->lock, then fetch aex_getattr.
+            let readRc = aex_readdir(h, dirIno, { rawCtx, cName, ino, ftype in
                 guard let rawCtx, let cName else { return 0 }
                 let ctx = Unmanaged<AEXDirPackContext>.fromOpaque(rawCtx).takeUnretainedValue()
                 let currentIdx = ctx.index
@@ -1845,8 +1930,13 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
                 case AEX_FT_SYMLINK: itemType = .symlink
                 default: itemType = .unknown
                 }
+                let nameStr = String(cString: cName)
+                if ctx.collectForAttributes {
+                    ctx.collected.append(DeferredAEXEntry(name: nameStr, ino: ino, itemType: itemType, nextCookie: currentIdx + 1))
+                    return ctx.collected.count >= 256 ? 1 : 0
+                }
                 let ok = ctx.packer.packEntry(
-                    name: FSFileName(string: String(cString: cName)),
+                    name: FSFileName(string: nameStr),
                     itemType: itemType,
                     itemID: FSItem.Identifier(rawValue: ino) ?? .invalid,
                     nextCookie: FSDirectoryCookie(rawValue: currentIdx + 1),
@@ -1854,6 +1944,24 @@ public final class AppleExplorerFSVolume: FSVolume, FSVolume.Operations, FSVolum
                 )
                 return ok ? 0 : 1
             }, Unmanaged.passUnretained(packCtx).toOpaque())
+
+            if readRc >= 0 && wantAttrs {
+                for entry in packCtx.collected {
+                    var cAttr = aex_attr_t()
+                    let entryAttrs: FSItem.Attributes? = (aex_getattr(h, entry.ino, &cAttr) == 0)
+                        ? self.buildAttributes(from: cAttr)
+                        : nil
+                    let ok = packer.packEntry(
+                        name: FSFileName(string: entry.name),
+                        itemType: entry.itemType,
+                        itemID: FSItem.Identifier(rawValue: entry.ino) ?? .invalid,
+                        nextCookie: FSDirectoryCookie(rawValue: entry.nextCookie),
+                        attributes: entryAttrs
+                    )
+                    if !ok { break }
+                }
+            }
+            return readRc
         }) else {
             reply(verifier, NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
             return

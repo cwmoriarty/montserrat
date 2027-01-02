@@ -15,12 +15,34 @@ public struct LogEntry: Identifiable, Sendable {
     }
 }
 
+public struct MountedVolumeStats: Sendable, Equatable {
+    public let mountPoint: String
+    public let totalBytes: UInt64
+    public let availableBytes: UInt64
+    public let engine: String?
+    public let readOnly: Bool
+
+    public var usedFraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        let used = totalBytes > availableBytes ? (totalBytes - availableBytes) : 0
+        return min(max(Double(used) / Double(totalBytes), 0.0), 1.0)
+    }
+
+    public var engineBadge: String? {
+        guard let engine, !engine.isEmpty else { return nil }
+        let lower = engine.lowercased()
+        if lower == "fskit" { return "FSKit" }
+        return "FUSE-T"
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var disks: [DiskInfo] = []
     @Published public var activeMounts: [MountRecord] = []
     @Published public var autoMountEnabled: Bool = false
     @Published public var useFakeroot: Bool = false
+    @Published public var revealInFinderOnMount: Bool = true
     @Published public var launchAtLoginEnabled: Bool = false
     @Published public var launchAtLoginStatus: SMAppService.Status = .notRegistered
     @Published public var hasLegacyDaemon: Bool = false
@@ -30,6 +52,8 @@ public final class AppModel: ObservableObject {
     @Published public var testDiskNGPath: String? = nil
     @Published public var photoRecNGPath: String? = nil
     @Published public var containerSessions: [UnlockedContainerSession] = []
+    @Published public var volumeStatsByMountPoint: [String: MountedVolumeStats] = [:]
+    @Published public var pendingLUKSFileTarget: String? = nil
     @Published public var busyTargets: Set<String> = []
     @Published public var selectedDiskForRepair: String? = nil
     @Published public var statusMessage: String = "Ready"
@@ -49,6 +73,10 @@ public final class AppModel: ObservableObject {
     }
 
     public init() {
+        let revealKey = "montserrat.revealInFinderOnMount"
+        if UserDefaults.standard.object(forKey: revealKey) != nil {
+            self.revealInFinderOnMount = UserDefaults.standard.bool(forKey: revealKey)
+        }
         NotificationManager.shared.requestAuthorization()
         SyncManager.shared.start()
         Task.detached {
@@ -59,6 +87,11 @@ public final class AppModel: ObservableObject {
         }
         startWatcher()
         checkForUpdates()
+    }
+
+    public func setRevealInFinderOnMount(_ enabled: Bool) {
+        revealInFinderOnMount = enabled
+        UserDefaults.standard.set(enabled, forKey: "montserrat.revealInFinderOnMount")
     }
 
     public func checkForUpdates(force: Bool = false) {
@@ -179,6 +212,51 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private nonisolated static func collectVolumeStats(
+        disks: [DiskInfo],
+        activeMounts: [MountRecord]
+    ) -> [String: MountedVolumeStats] {
+        var recordByCanonMount: [String: MountRecord] = [:]
+        for rec in activeMounts {
+            recordByCanonMount[MountTable.canonicalPath(rec.mountPoint)] = rec
+        }
+        var mountPoints: [String] = []
+        var seen = Set<String>()
+        for rec in activeMounts {
+            if seen.insert(rec.mountPoint).inserted {
+                mountPoints.append(rec.mountPoint)
+            }
+        }
+        for disk in disks {
+            for vol in disk.volumes {
+                if let mnt = vol.effectiveMountPoint, seen.insert(mnt).inserted {
+                    mountPoints.append(mnt)
+                }
+            }
+        }
+
+        var result: [String: MountedVolumeStats] = [:]
+        #if canImport(Darwin)
+        for mnt in mountPoints {
+            var s = statfs()
+            guard statfs(mnt, &s) == 0 else { continue }
+            let bsize = UInt64(s.f_bsize)
+            let total = bsize &* UInt64(s.f_blocks)
+            let avail = bsize &* UInt64(s.f_bavail)
+            let rec = recordByCanonMount[MountTable.canonicalPath(mnt)]
+            let isRO = rec?.readOnly ?? ((UInt32(s.f_flags) & UInt32(MNT_RDONLY)) != 0)
+            result[mnt] = MountedVolumeStats(
+                mountPoint: mnt,
+                totalBytes: total,
+                availableBytes: avail,
+                engine: rec?.engine,
+                readOnly: isRO
+            )
+        }
+        #endif
+        return result
+    }
+
     public func refresh(onComplete: (@MainActor () -> Void)? = nil) {
         if let onComplete {
             pendingRefreshCompletions.append(onComplete)
@@ -191,6 +269,7 @@ public final class AppModel: ObservableObject {
         Task.detached {
             let disks = DiskProbe.listDisks(includeInternal: false)
             let activeMounts = mountManager.activeMounts()
+            let volumeStats = Self.collectVolumeStats(disks: disks, activeMounts: activeMounts)
             let containerSessions = ContainerManager.shared.activeSessions()
             let hasLegacyDaemon = PrivilegeManager.hasLegacyDaemonInstalled()
             let loginStatus = SMAppService.mainApp.status
@@ -203,6 +282,7 @@ public final class AppModel: ObservableObject {
                 guard let self = self, self.refreshGeneration == generation else { return }
                 self.disks = disks
                 self.activeMounts = activeMounts
+                self.volumeStatsByMountPoint = volumeStats
                 self.containerSessions = containerSessions
                 self.launchAtLoginStatus = loginStatus
                 self.launchAtLoginEnabled = (loginStatus == .enabled)
@@ -261,7 +341,7 @@ public final class AppModel: ObservableObject {
                               vol.fileSystem.state == .needsRecovery ||
                               vol.fileSystem.state == .needsCheck ||
                               vol.fileSystem.state == .backupSuperblockRecoverable
-                mount(target: "/dev/\(vol.bsdName)", readOnly: needsRO)
+                mount(target: "/dev/\(vol.bsdName)", readOnly: needsRO, revealInFinder: false)
             }
         }
     }
@@ -367,9 +447,10 @@ public final class AppModel: ObservableObject {
         return res
     }
 
-    public func mount(target: String, readOnly: Bool = false) {
+    public func mount(target: String, readOnly: Bool = false, revealInFinder: Bool? = nil) {
         guard beginBusy(target) else { return }
         let fakeroot = useFakeroot
+        let shouldReveal = revealInFinder ?? revealInFinderOnMount
         lastError = nil
         log("Mounting \(target) (RO: \(readOnly), fakeroot: \(fakeroot))...")
         statusMessage = "Mounting \(target)..."
@@ -390,6 +471,9 @@ public final class AppModel: ObservableObject {
                         NotificationManager.shared.post(
                             event: .volumeMounted(volume: target, fsKind: "Montserrat", mountPoint: mountedPath)
                         )
+                        if shouldReveal && mountedPath != "/Volumes" {
+                            self.openMountPoint(mountedPath)
+                        }
                         self.refresh()
                     }
                     return
@@ -412,6 +496,9 @@ public final class AppModel: ObservableObject {
                             mountPoint: rec.mountPoint
                         )
                     )
+                    if shouldReveal {
+                        self.openMountPoint(rec.mountPoint)
+                    }
                     self.refresh()
                 }
             } catch {
@@ -888,16 +975,65 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func chooseAndMountBackupBundle() {
+    public func chooseAndMountDiskImage() {
         let panel = NSOpenPanel()
-        panel.title = "Select a .sparsebundle, .backupbundle, .dmg, or Backups.backupdb Folder"
+        panel.title = "Select Disk Image or Backup"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.treatsFilePackagesAsDirectories = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        handleIncomingFileURLs([url])
+    }
 
-        let target = url.path
+    public func handleIncomingFileURLs(_ urls: [URL]) {
+        for url in urls where url.isFileURL {
+            mountLocalFileOrBundle(url: url)
+        }
+    }
+
+    private func mountLocalFileOrBundle(url: URL) {
+        let path = url.path
+        let ext = url.pathExtension.lowercased()
+        let name = url.lastPathComponent
+        let isBackupKind = ["sparsebundle", "backupbundle", "sparseimage", "dmg"].contains(ext) ||
+                           name == "Backups.backupdb"
+        if isBackupKind {
+            mountBackupPath(path)
+            return
+        }
+
+        lastError = nil
+        log("Inspecting image \(name)...")
+        statusMessage = "Inspecting \(name)..."
+        Task.detached {
+            let probe = SuperblockProbe.probe(path: path)
+            await MainActor.run {
+                if let kind = probe?.fileSystem {
+                    switch kind {
+                    case .luks1, .luks2:
+                        self.pendingLUKSFileTarget = path
+                        self.statusMessage = "Passphrase required for \(name)"
+                        return
+                    case .lvm2:
+                        self.activateLVM2(target: path, readOnly: true)
+                        return
+                    case .linuxRaid:
+                        self.assembleRAID(target: path)
+                        return
+                    default:
+                        if kind.isMountableByMontserrat {
+                            self.mount(target: path, readOnly: kind.isReadOnlySupported)
+                            return
+                        }
+                    }
+                }
+                self.mountBackupPath(path)
+            }
+        }
+    }
+
+    private func mountBackupPath(_ target: String) {
         lastError = nil
         log("Mounting backup target \(target)...")
         statusMessage = "Mounting backup..."
@@ -907,8 +1043,13 @@ public final class AppModel: ObservableObject {
                 await MainActor.run {
                     let dest = session.mountedVolumePoint ?? session.mapperMountPoint
                     self.log("Mounted backup \(session.volumeName) at \(dest)")
+                    if let warn = session.innerMountError {
+                        self.lastError = "Unlocked container, but inner mount failed: \(warn)"
+                    }
                     self.statusMessage = "Mounted \(session.volumeName)"
-                    self.openMountPoint(dest)
+                    if self.revealInFinderOnMount {
+                        self.openMountPoint(dest)
+                    }
                     self.refresh()
                 }
             } catch {
@@ -921,8 +1062,93 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    public func chooseAndMountBackupBundle() {
+        let panel = NSOpenPanel()
+        panel.title = "Select Backup Bundle or Disk Image"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        mountBackupPath(url.path)
+    }
+
+    public func unmountAll() {
+        let key = "__unmount_all__"
+        guard beginBusy(key) else { return }
+        lastError = nil
+        log("Unmounting all active Montserrat volumes...")
+        statusMessage = "Unmounting all..."
+        Task.detached {
+            var errors: [String] = []
+            for session in ContainerManager.shared.activeSessions() {
+                do {
+                    try ContainerManager.shared.closeContainer(targetOrID: session.id)
+                } catch {
+                    if !PrivilegeManager.isRoot {
+                        do {
+                            let kindUpper = session.containerKind.uppercased()
+                            let closeArgs: [String] = kindUpper.contains("LVM")
+                                ? ["lvm", "deactivate", session.id]
+                                : (kindUpper.contains("RAID") ? ["raid", "stop", session.id] : ["luks", "lock", session.id])
+                            _ = try Self.runPrivilegedCLI(arguments: closeArgs)
+                        } catch {
+                            errors.append("\(session.volumeName): \(error.localizedDescription)")
+                        }
+                    } else {
+                        errors.append("\(session.volumeName): \(error.localizedDescription)")
+                    }
+                }
+            }
+            for rec in MountManager.shared.activeMounts() {
+                do {
+                    try MountManager.shared.unmount(target: rec.mountPoint)
+                } catch {
+                    if !PrivilegeManager.isRoot {
+                        do {
+                            _ = try Self.runPrivilegedCLI(arguments: ["unmount", rec.mountPoint])
+                        } catch {
+                            errors.append("\(rec.mountPoint): \(error.localizedDescription)")
+                        }
+                    } else {
+                        errors.append("\(rec.mountPoint): \(error.localizedDescription)")
+                    }
+                }
+            }
+            let failureMsg = errors.isEmpty ? nil : errors.joined(separator: "\n")
+            await MainActor.run {
+                self.endBusy(key)
+                if let failureMsg {
+                    self.lastError = failureMsg
+                    self.statusMessage = "Some unmounts failed"
+                    self.log("Unmount all warnings: \(failureMsg)")
+                } else {
+                    self.statusMessage = "Unmounted all volumes"
+                    self.log("Unmounted all active Montserrat volumes")
+                }
+                self.refresh()
+            }
+        }
+    }
+
     public func openMountPoint(_ path: String) {
         NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    public func copyToClipboard(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "Copied \(label)"
+    }
+
+    public func openInTerminal(_ path: String) {
+        let escaped = PrivilegeManager.escapeShellArgument(path)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"cd \(escaped)\"\nend tell"
+        Task.detached {
+            _ = try? CommandRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 5.0)
+        }
     }
 
     public func openInTestDiskNG(target: String, preferPhotoRec: Bool = false) {

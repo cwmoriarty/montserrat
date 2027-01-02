@@ -16,6 +16,8 @@ public final class SyncManager: @unchecked Sendable {
     private let powerQueueKey = DispatchSpecificKey<UInt8>()
     private var isRunning = false
     internal var barrierSyncHook: (() -> Void)?
+    internal var periodicSyncHook: (() -> Void)?
+    internal var activeRWMountPointsProvider: (() -> [String])?
 
     #if canImport(IOKit)
     // IOKit system power message constants (defined as C macros in <IOKit/IOMessage.h>)
@@ -60,7 +62,7 @@ public final class SyncManager: @unchecked Sendable {
             self.isRunning = true
 
             let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now() + intervalSeconds, repeating: intervalSeconds)
+            t.schedule(deadline: .now() + intervalSeconds, repeating: intervalSeconds, leeway: .seconds(5))
             t.setEventHandler { [weak self] in
                 self?.performPeriodicSync()
             }
@@ -91,10 +93,34 @@ public final class SyncManager: @unchecked Sendable {
         }
     }
 
-    /// Performs asynchronous dirty page write-back without blocking I/O pipelines
+    /// Returns currently mounted Montserrat read-write mount points with zero kernel syscalls when idle.
+    private func activeReadWriteMountPoints() -> [String] {
+        if let provider = activeRWMountPointsProvider {
+            return provider()
+        }
+        let recorded = MountManager.shared.allRecordedMounts()
+        let rwCandidates = recorded.filter { !$0.readOnly }
+        guard !rwCandidates.isEmpty else { return [] }
+        let sysMounts = Set(MountTable.entries().map { MountTable.canonicalPath($0.on) })
+        return rwCandidates
+            .filter { sysMounts.contains(MountTable.canonicalPath($0.mountPoint)) }
+            .map(\.mountPoint)
+    }
+
+    /// Flushes dirty buffers ONLY when at least one Montserrat read-write mount is active.
+    /// Completely avoids waking the SSD or running global `sync()` when idle.
     public func performPeriodicSync() {
+        let rwMounts = activeReadWriteMountPoints()
+        guard !rwMounts.isEmpty else { return }
+        if let hook = periodicSyncHook {
+            hook()
+            return
+        }
         #if canImport(Darwin)
         Darwin.sync()
+        for mountPoint in rwMounts {
+            flushBarrier(mountPoint: mountPoint)
+        }
         #endif
     }
 
@@ -104,12 +130,12 @@ public final class SyncManager: @unchecked Sendable {
             hook()
             return
         }
+        let rwMounts = activeReadWriteMountPoints()
+        guard !rwMounts.isEmpty else { return }
         #if canImport(Darwin)
         Darwin.sync()
-
-        let mounts = MountManager.shared.activeMounts()
-        for mount in mounts {
-            flushBarrier(mountPoint: mount.mountPoint)
+        for mountPoint in rwMounts {
+            flushBarrier(mountPoint: mountPoint)
         }
         #endif
     }

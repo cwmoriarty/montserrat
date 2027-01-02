@@ -50,8 +50,24 @@ public final class DiskWatcher: @unchecked Sendable {
             }
         }
 
+        let changedCallback: DADiskDescriptionChangedCallback = { disk, _, ctx in
+            guard let ctx = ctx else { return }
+            let watcher = Unmanaged<DiskWatcher>.fromOpaque(ctx).takeUnretainedValue()
+            if let bsdName = DADiskGetBSDName(disk) {
+                let name = String(cString: bsdName)
+                watcher.deliver(bsdName: name, event: .changed)
+            }
+        }
+
+        let watchKeys = [
+            kDADiskDescriptionVolumePathKey,
+            kDADiskDescriptionVolumeNameKey,
+            kDADiskDescriptionMediaContentKey
+        ] as CFArray
+
         DARegisterDiskAppearedCallback(session, nil, appearedCallback, context)
         DARegisterDiskDisappearedCallback(session, nil, disappearedCallback, context)
+        DARegisterDiskDescriptionChangedCallback(session, nil, watchKeys, changedCallback, context)
         DASessionScheduleWithRunLoop(session, runLoop, CFRunLoopMode.defaultMode.rawValue)
         #endif
     }

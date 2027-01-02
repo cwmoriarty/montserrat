@@ -494,29 +494,18 @@ public enum EngineRegistry {
         let bundlePath = findFSKitExtensionBundle()
 
         // 1. Authoritative check via FSKit's FSClient (queries fskitd directly for real System Settings enablement).
-        if let fsClientResult = queryFSClientModule(bundleID: fskitExtensionBundleID) {
-            switch fsClientResult {
-            case .found(let urlPath, let isEnabled):
-                return FSKitExtensionStatus(
-                    osSupported: true,
-                    state: isEnabled ? .enabled : .registeredNeedsApproval,
-                    bundlePath: bundlePath,
-                    registeredPath: urlPath,
-                    summary: isEnabled
-                        ? "Native Apple FSKit extension is enabled."
-                        : "FSKit extension is registered; enable Montserrat File System in System Settings -> Login Items & Extensions -> File System Extensions."
-                )
-            case .notInstalled:
-                return FSKitExtensionStatus(
-                    osSupported: true,
-                    state: bundlePath == nil ? .missingBundle : .notRegistered,
-                    bundlePath: bundlePath,
-                    registeredPath: nil,
-                    summary: bundlePath == nil
-                        ? "MontserratFSKit.appex bundle not found."
-                        : "Extension bundled but not registered with FSKit yet."
-                )
-            }
+        // If FSClient reports .notInstalled (e.g. unapproved extension or non-app CLI caller), fall through
+        // to pluginkit so extensions registered via `pluginkit -a` accurately report .registeredNeedsApproval.
+        if case .found(let urlPath, let isEnabled) = queryFSClientModule(bundleID: fskitExtensionBundleID) {
+            return FSKitExtensionStatus(
+                osSupported: true,
+                state: isEnabled ? .enabled : .registeredNeedsApproval,
+                bundlePath: bundlePath,
+                registeredPath: urlPath,
+                summary: isEnabled
+                    ? "Native Apple FSKit extension is enabled."
+                    : "FSKit extension is registered; enable Montserrat File System in System Settings -> Login Items & Extensions -> File System Extensions."
+            )
         }
 
         // 2. Fallback to pluginkit discovery if FSClient XPC is unavailable (e.g. headless CI session).

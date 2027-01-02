@@ -331,4 +331,229 @@ struct ProductionReadinessTests {
         #expect(lvmRc == -EINVAL)
         #expect(lvCtx == nil)
     }
+
+    @Test("v2.2.0: ext4_bridge LRU read cache coherency, eviction, readdir_plus, and invalid component guards")
+    func testExt4BridgeReadCacheReaddirPlusAndGuards() throws {
+        guard let mke2fs = EngineRegistry.findBinary("mke2fs") else { return }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ext4_v220_\(UUID().uuidString).img")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try Data(repeating: 0, count: 8 * 1024 * 1024).write(to: tempURL)
+        #expect(try CommandRunner.run(mke2fs, arguments: ["-t", "ext4", "-F", tempURL.path]).isSuccess)
+
+        var ctx: OpaquePointer?
+        #expect(ext4_bridge_mount(tempURL.path, 0, &ctx) == 0)
+        guard let ctx else { return }
+        defer { ext4_bridge_unmount(ctx) }
+
+        // 1. Reject invalid directory entry component names (., .., /, empty)
+        var badIno: UInt64 = 0
+        #expect(".".withCString { ext4_bridge_create(ctx, 2, $0, 0o644, &badIno) } == -EINVAL)
+        #expect("..".withCString { ext4_bridge_create(ctx, 2, $0, 0o644, &badIno) } == -EINVAL)
+        #expect("a/b".withCString { ext4_bridge_create(ctx, 2, $0, 0o644, &badIno) } == -EINVAL)
+        #expect("".withCString { ext4_bridge_mkdir(ctx, 2, $0, 0o755, &badIno) } == -EINVAL)
+        #expect("..".withCString { ext4_bridge_unlink(ctx, 2, $0) } == -EINVAL)
+
+        // 2. Create 12 files (> 8-slot LRU read cache) to exercise cache hits + eviction
+        var inos: [UInt64] = []
+        for i in 0..<12 {
+            var ino: UInt64 = 0
+            let name = "file_\(i).bin"
+            #expect(name.withCString { ext4_bridge_create(ctx, 2, $0, 0o644, &ino) } == 0)
+            let payload = Data(repeating: UInt8(0x30 + i), count: 8192)
+            var written = 0
+            let wrc: Int32 = payload.withUnsafeBytes { raw in
+                ext4_bridge_write(ctx, ino, 0, payload.count, raw.baseAddress, &written)
+            }
+            #expect(wrc == 0)
+            #expect(written == 8192)
+            inos.append(ino)
+        }
+        #expect(ext4_bridge_sync(ctx) == 0)
+
+        // Sequential & interleaved reads across all 12 files
+        for pass in 0..<2 {
+            for (i, ino) in inos.enumerated() {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                var got = 0
+                let off: UInt64 = pass == 0 ? 0 : 4096
+                #expect(ext4_bridge_read(ctx, ino, off, 4096, &buf, &got) == 0)
+                #expect(got == 4096)
+                #expect(buf.allSatisfy { $0 == UInt8(0x30 + i) })
+            }
+        }
+
+        // 3. Coherency: overwrite file_0 while cached, then immediately read back
+        let patch = Data("UPDATED_V220_PAYLOAD".utf8)
+        var patchedBytes = 0
+        let prc: Int32 = patch.withUnsafeBytes { raw in
+            ext4_bridge_write(ctx, inos[0], 100, patch.count, raw.baseAddress, &patchedBytes)
+        }
+        #expect(prc == 0)
+        var verifyBuf = [UInt8](repeating: 0, count: patch.count)
+        var gotPatch = 0
+        #expect(ext4_bridge_read(ctx, inos[0], 100, patch.count, &verifyBuf, &gotPatch) == 0)
+        #expect(Data(verifyBuf) == patch)
+
+        // 4. Truncate file_0 via set_attrs and verify read stops at new EOF
+        var truncAttrs = ext4_item_attrs_t()
+        truncAttrs.size = 64
+        #expect(ext4_bridge_set_attrs(ctx, inos[0], 0x20, &truncAttrs) == 0)
+        var smallBuf = [UInt8](repeating: 0, count: 256)
+        var gotSmall = 0
+        #expect(ext4_bridge_read(ctx, inos[0], 0, 256, &smallBuf, &gotSmall) == 0)
+        #expect(gotSmall == 64)
+
+        // 5. readdir_plus populates inline attributes without deadlocking (even if callback calls get_attrs)
+        final class PlusBox {
+            var ctx: OpaquePointer
+            var seen: [String: UInt64] = [:]
+            init(ctx: OpaquePointer) { self.ctx = ctx }
+        }
+        let pbox = PlusBox(ctx: ctx)
+        let rdRc = ext4_bridge_readdir_plus(ctx, 2, 0, 1, { rawCtx, cName, ino, _, _, attrsPtr in
+            guard let rawCtx, let cName else { return 0 }
+            let holder = Unmanaged<PlusBox>.fromOpaque(rawCtx).takeUnretainedValue()
+            let name = String(cString: cName)
+            if let attrsPtr {
+                holder.seen[name] = attrsPtr.pointee.size
+            }
+            // Verify recursive lock defense-in-depth never deadlocks if re-entered
+            var nested = ext4_item_attrs_t()
+            _ = ext4_bridge_get_attrs(holder.ctx, ino, &nested)
+            return 1
+        }, Unmanaged.passUnretained(pbox).toOpaque())
+        #expect(rdRc == 0)
+        #expect(pbox.seen["file_0.bin"] == 64)
+        #expect(pbox.seen["file_1.bin"] == 8192)
+    }
+
+    #if canImport(FSKit)
+    @Test("v2.2.0: Ext4FSVolume enumerateDirectory with attributes completes without deadlock")
+    func testExt4FSVolumeEnumerateDirectoryWithAttributesNoDeadlock() throws {
+        guard #available(macOS 15.4, *) else { return }
+        guard let mke2fs = EngineRegistry.findBinary("mke2fs") else { return }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fskit_enum_attrs_\(UUID().uuidString).img")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try Data(repeating: 0, count: 8 * 1024 * 1024).write(to: tempURL)
+        #expect(try CommandRunner.run(mke2fs, arguments: ["-t", "ext4", "-F", tempURL.path]).isSuccess)
+
+        let vol = Ext4FSVolume(
+            volumeID: FSVolume.Identifier(),
+            volumeName: FSFileName(string: "FSKitEnumTest"),
+            devicePath: tempURL.path,
+            readOnly: false
+        )
+        #expect(vol.isMounted)
+        defer {
+            let unmSem = DispatchSemaphore(value: 0)
+            vol.unmount { unmSem.signal() }
+            _ = unmSem.wait(timeout: .now() + 2.0)
+        }
+
+        let root = Ext4FSItem(inodeNumber: 2, itemType: 2)
+        let createSem = DispatchSemaphore(value: 0)
+        final class CreatedBox: @unchecked Sendable { var item: FSItem? }
+        let createdBox = CreatedBox()
+        let createAttrs = FSItem.SetAttributesRequest()
+        createAttrs.mode = 0o640
+        vol.createItem(
+            named: FSFileName(string: "readme.md"),
+            type: .file,
+            inDirectory: root,
+            attributes: createAttrs
+        ) { item, _, _ in
+            createdBox.item = item
+            createSem.signal()
+        }
+        #expect(createSem.wait(timeout: .now() + 3.0) == .success)
+        if let fileItem = createdBox.item {
+            let writeSem = DispatchSemaphore(value: 0)
+            vol.write(contents: Data("hello-montserrat-fskit".utf8), to: fileItem, at: 0) { _, _ in
+                writeSem.signal()
+            }
+            #expect(writeSem.wait(timeout: .now() + 3.0) == .success)
+        }
+
+        // Request attributes during enumeration — this previously deadlocked on non-recursive ctx->lock!
+        let enumSem = DispatchSemaphore(value: 0)
+        final class EnumResult: @unchecked Sendable {
+            var rc: Int32 = -1
+            var verifier: FSDirectoryVerifier = FSDirectoryVerifier(rawValue: 0)
+            var entries: [String: (type: FSItem.ItemType, size: UInt64, mode: UInt32)] = [:]
+        }
+        let enumRes = EnumResult()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = vol.enumerateDirectoryEntries(
+                for: 2,
+                startingAt: 0,
+                verifier: FSDirectoryVerifier(rawValue: 0),
+                includeAttributes: true
+            ) { name, itemType, _, _, attrs in
+                if let nameStr = name.string, let attrs {
+                    enumRes.entries[nameStr] = (itemType, attrs.size, attrs.mode)
+                }
+                return true
+            }
+            if let (rc, verifier) = result {
+                enumRes.rc = rc
+                enumRes.verifier = verifier
+            }
+            enumSem.signal()
+        }
+        let completed = enumSem.wait(timeout: .now() + 5.0)
+        #expect(completed == .success)
+        #expect(enumRes.rc == 0)
+        #expect(enumRes.verifier.rawValue != 0)
+        #expect(enumRes.entries["readme.md"]?.type == .file)
+        #expect(enumRes.entries["readme.md"]?.size == 22)
+        #expect(((enumRes.entries["readme.md"]?.mode ?? 0) & 0o777) == 0o640)
+    }
+    #endif
+
+    @Test("v2.2.0: SyncManager skips periodic sync when no read-write mounts are active")
+    func testSyncManagerSkipsPeriodicSyncWhenIdle() {
+        let manager = SyncManager()
+        defer { manager.stop() }
+        var syncCalls = 0
+        manager.periodicSyncHook = {
+            syncCalls += 1
+        }
+        manager.activeRWMountPointsProvider = { [] }
+        manager.performPeriodicSync()
+        #expect(syncCalls == 0)
+
+        manager.activeRWMountPointsProvider = { ["/Volumes/MockRW"] }
+        manager.performPeriodicSync()
+        #expect(syncCalls == 1)
+    }
+
+    @Test("v2.2.0: CLI completions and unmount --all behave cleanly")
+    func testCLICompletionsAndUnmountAll() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let candidates = [
+            packageRoot.appendingPathComponent(".build/out/Products/Debug/montserrat").path,
+            packageRoot.appendingPathComponent(".build/debug/montserrat").path,
+            packageRoot.appendingPathComponent(".build/apple/Products/Debug/montserrat").path,
+            packageRoot.appendingPathComponent("dist/bin/montserrat").path
+        ]
+        guard let cli = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+
+        for (shell, marker) in [("zsh", "#compdef montserrat"), ("bash", "complete -F _montserrat_completions"), ("fish", "complete -c montserrat")] {
+            let res = try CommandRunner.run(cli, arguments: ["completions", shell], timeout: 5.0)
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains(marker))
+        }
+
+        let badShell = try CommandRunner.run(cli, arguments: ["completions", "csh"], timeout: 5.0)
+        #expect(badShell.exitCode != 0)
+    }
 }

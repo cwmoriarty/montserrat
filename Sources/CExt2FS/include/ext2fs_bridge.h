@@ -32,6 +32,7 @@ typedef struct {
 } ext4_item_attrs_t;
 
 typedef int (*ext4_dir_packer_fn)(void *user_ctx, const char *name, uint64_t ino, uint8_t file_type, uint64_t next_cookie);
+typedef int (*ext4_dir_plus_packer_fn)(void *user_ctx, const char *name, uint64_t ino, uint8_t file_type, uint64_t next_cookie, const ext4_item_attrs_t *attrs);
 typedef int (*ext4_xattr_cb_fn)(void *user_ctx, const char *name);
 typedef int (*ext4_io_read_fn)(void *io_ctx, uint64_t offset, size_t length, void *buffer, size_t *actually_read);
 typedef int (*ext4_io_write_fn)(void *io_ctx, uint64_t offset, size_t length, const void *buffer, size_t *actually_written);
@@ -55,6 +56,7 @@ int ext4_bridge_lookup(ext4_context_t *ctx, uint64_t parent_ino, const char *nam
 int ext4_bridge_get_attrs(ext4_context_t *ctx, uint64_t ino, ext4_item_attrs_t *out_attrs);
 int ext4_bridge_set_attrs(ext4_context_t *ctx, uint64_t ino, uint32_t mask, const ext4_item_attrs_t *in_attrs);
 int ext4_bridge_readdir(ext4_context_t *ctx, uint64_t dir_ino, uint64_t start_cookie, ext4_dir_packer_fn packer, void *user_ctx);
+int ext4_bridge_readdir_plus(ext4_context_t *ctx, uint64_t dir_ino, uint64_t start_cookie, int include_attrs, ext4_dir_plus_packer_fn packer, void *user_ctx);
 int ext4_bridge_read(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t length, void *buffer, size_t *actually_read);
 int ext4_bridge_write(ext4_context_t *ctx, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *actually_written);
 int ext4_bridge_readlink(ext4_context_t *ctx, uint64_t ino, char *buf, size_t buflen, size_t *out_len);

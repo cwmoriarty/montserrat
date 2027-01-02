@@ -114,7 +114,7 @@ echo "==> Step 10: Reconciling active mounts and teardown..."
 /usr/sbin/diskutil unmountDisk force "$DEV_NODE" >/dev/null 2>&1 || true
 DETACHED="false"
 for _attempt in 1 2 3 4 5; do
-    if hdiutil detach "$DEV_NODE" -force >/dev/null 2>&1; then
+    if /usr/sbin/diskutil eject force "$DEV_NODE" >/dev/null 2>&1 || hdiutil detach "$DEV_NODE" -force >/dev/null 2>&1; then
         DETACHED="true"
         break
     fi
